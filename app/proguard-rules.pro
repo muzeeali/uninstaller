@@ -67,4 +67,11 @@
 # Google Mobile Ads (AdMob) — required to prevent stripping in release builds
 -keep class com.google.android.gms.ads.** { *; }
 -keep class com.google.android.gms.common.** { *; }
--dontwarn com.google.android.gms.**
+-dontwarn com.google.android.gms.internal.**
+
+# User Messaging Platform (UMP)
+-keep class com.google.android.ump.** { *; }
+
+# Google Play Billing (R8 full-mode keep rules)
+-keep class com.android.billingclient.api.** { *; }
+-keep class com.android.vending.billing.** { *; }

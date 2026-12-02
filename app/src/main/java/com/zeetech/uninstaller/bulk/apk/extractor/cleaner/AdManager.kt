@@ -2,17 +2,19 @@ package com.zeetech.uninstaller.bulk.apk.extractor.cleaner
 
 import android.app.Activity
 import android.content.Context
-import android.os.Bundle
-// Logging routed through Logger to avoid debug output in production
-import java.lang.ref.WeakReference
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.view.WindowInsets
+import android.view.WindowManager
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.ProcessLifecycleOwner
 import com.google.android.gms.ads.AdError
+import com.google.android.gms.ads.AdListener
 import com.google.android.gms.ads.AdLoader
 import com.google.android.gms.ads.AdRequest
 import com.google.android.gms.ads.AdSize
 import com.google.android.gms.ads.AdView
-import com.google.ads.mediation.admob.AdMobAdapter
-// No import needed for BuildConfig in same package
-import com.google.android.gms.ads.AdListener
 import com.google.android.gms.ads.FullScreenContentCallback
 import com.google.android.gms.ads.LoadAdError
 import com.google.android.gms.ads.MobileAds
@@ -23,23 +25,24 @@ import com.google.android.gms.ads.nativead.NativeAd
 import com.google.android.gms.ads.nativead.NativeAdOptions
 import com.google.android.gms.ads.rewarded.RewardedAd
 import com.google.android.gms.ads.rewarded.RewardedAdLoadCallback
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.asStateFlow
-import com.google.android.ump.ConsentDebugSettings
-import com.google.android.ump.ConsentForm
 import com.google.android.ump.ConsentInformation
 import com.google.android.ump.ConsentRequestParameters
 import com.google.android.ump.UserMessagingPlatform
 import com.google.firebase.Firebase
+import com.google.firebase.remoteconfig.FirebaseRemoteConfig
 import com.google.firebase.remoteconfig.remoteConfig
-import com.google.firebase.remoteconfig.remoteConfigSettings
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import java.lang.ref.WeakReference
 
 private const val TAG = "AdManager"
 
-// NOTE: Test ad unit IDs removed from source. Production IDs below are used.
-
 object AdManager {
     const val DEBUG_SUPPRESS_ADS = false // Set to false for production
+
+    private const val APP_OPEN_MAX_AGE_MS = 4 * 60 * 60 * 1000L
+    private const val INTERSTITIAL_COOLDOWN_MS = 90_000L
 
     // Weak activity reference
     private var activityRef: WeakReference<Activity>? = null
@@ -50,15 +53,36 @@ object AdManager {
     private var appCtx: Context? = null
     fun getAppContext(): Context? = appCtx
 
-    // Ad unit IDs (production)
-    private const val AD_UNIT_APP_OPEN: String = "ca-app-pub-6425054459696619/3748084648"
-    private const val AD_UNIT_INTERSTITIAL: String = "ca-app-pub-6425054459696619/8013363790"
-    private const val AD_UNIT_REWARDED: String = "ca-app-pub-6425054459696619/1377906329"
-    private const val AD_UNIT_BANNER: String = "ca-app-pub-6425054459696619/9326445462"
-    private const val AD_UNIT_NATIVE: String = "ca-app-pub-6425054459696619/3786222715"
+    // Ad unit IDs: official Google test IDs in DEBUG, production IDs in RELEASE
+    private val AD_UNIT_APP_OPEN: String
+        get() = if (BuildConfig.DEBUG) "ca-app-pub-3940256099942544/9257395921"
+        else "ca-app-pub-6425054459696619/3748084648"
 
-    // Consent / personalization flags
-    private var isPersonalizedAdsAllowed: Boolean = true
+    private val AD_UNIT_INTERSTITIAL: String
+        get() = if (BuildConfig.DEBUG) "ca-app-pub-3940256099942544/1033173712"
+        else "ca-app-pub-6425054459696619/8013363790"
+
+    private val AD_UNIT_REWARDED: String
+        get() = if (BuildConfig.DEBUG) "ca-app-pub-3940256099942544/5224354917"
+        else "ca-app-pub-6425054459696619/1377906329"
+
+    private val AD_UNIT_BANNER: String
+        get() = if (BuildConfig.DEBUG) "ca-app-pub-3940256099942544/9214589741"
+        else "ca-app-pub-6425054459696619/9326445462"
+
+    private val AD_UNIT_NATIVE: String
+        get() = if (BuildConfig.DEBUG) "ca-app-pub-3940256099942544/2247696110"
+        else "ca-app-pub-6425054459696619/3786222715"
+
+    // Initialization & Consent State
+    private var initialized = false
+    private var mobileAdsInitStarted = false
+
+    private val _canRequestAds = MutableStateFlow(false)
+    val canRequestAds: StateFlow<Boolean> = _canRequestAds.asStateFlow()
+
+    private val _privacyOptionsRequired = MutableStateFlow(false)
+    val privacyOptionsRequired: StateFlow<Boolean> = _privacyOptionsRequired.asStateFlow()
 
     // Single-active ad lock
     private var isAdShowing = false
@@ -66,37 +90,30 @@ object AdManager {
     // AppOpen
     private var appOpenAd: AppOpenAd? = null
     private var appOpenAdLoading = false
+    private var appOpenLoadTimeMs: Long = 0L
     private var appOpenShownThisColdStart = false
     private var pendingShowAppOpenOnLoad = false
-    // If true, allow showing App Open on every foreground resume (not just once per cold start)
-    // Set to false to avoid showing App Open on every resume; prefer cold-start only.
+    private var suppressNextAppOpen = false
+    private var appOpenResumeCount = 0
+
+    // If true, allow showing App Open on every foreground resume (with skip-1);
+    // if false, show only on cold start.
     var appOpenShowEveryResume: Boolean = true
-    // Tracks whether the application lifecycle onStart has run at least once.
-    // Used by MainActivity to decide first-start behavior across Activity recreations.
     var appLifecycleFirstStart = true
-    
-    // Tracks if an app open ad was successfully rendered on screen
     var appOpenWasActuallyShown = false
-    
-    // Called when an app open ad is dismissed — set by MainActivity before showing
     var onAppOpenAdDismissed: (() -> Unit)? = null
 
     // Interstitial
     private var interstitialAd: InterstitialAd? = null
     private var interstitialLoading = false
+    private var lastInterstitialShownMs: Long = 0L
 
     // Rewarded
     private var rewardedAd: RewardedAd? = null
     private var rewardedLoading = false
     private val _isRewardedReadyFlow = MutableStateFlow(false)
-    val isRewardedReadyFlow = _isRewardedReadyFlow.asStateFlow()
+    val isRewardedReadyFlow: StateFlow<Boolean> = _isRewardedReadyFlow.asStateFlow()
     var rewardedUnlockActive = false
-
-    // Single universal interstitial event counter (used by all contextual triggers)
-    // No persistence — counter is in-memory only
-
-    // Preserve selection-cycle semantics (only fire once while user has >=3 selected)
-    // No critical-flow suppression — event-based throttle controls shows
 
     // Remote Config flags
     private var adsEnabled = true
@@ -109,37 +126,65 @@ object AdManager {
     private var counterInterstitialEnabled = true
     private var interstitialFrequency = 3
 
-    // Native Advanced Ads (bounded LRU cache keyed by list slot so scrolling loads distinct ads)
-    private const val MAX_CACHED_NATIVE_ADS = 6
-    private val nativeAdSlots = LinkedHashMap<String, NativeAd>(8, 0.75f, true)
+    // Native Advanced Ads (bounded LRU cache with deferred destruction for bound views)
+    private const val MAX_CACHED_NATIVE_ADS = 12
+    private val nativeAdSlots = LinkedHashMap<String, NativeAd>(16, 0.75f, true)
+    private val boundNativeSlots = mutableSetOf<String>()
+    private val boundEvictedAds = mutableMapOf<String, NativeAd>()
     private val loadingNativeSlots = mutableSetOf<String>()
     private val nativeSlotCallbacks = mutableMapOf<String, MutableList<(NativeAd?) -> Unit>>()
-    private val _isMobileAdsReady = MutableStateFlow(false)
-    val isMobileAdsReady = _isMobileAdsReady.asStateFlow()
-    private val _nativeAdsAllowed = MutableStateFlow(true)
-    val nativeAdsAllowed = _nativeAdsAllowed.asStateFlow()
 
-    // Shared Interstitial Counter (Category 2)
+    private val _isMobileAdsReady = MutableStateFlow(false)
+    val isMobileAdsReady: StateFlow<Boolean> = _isMobileAdsReady.asStateFlow()
+
+    private val _nativeAdsAllowed = MutableStateFlow(false)
+    val nativeAdsAllowed: StateFlow<Boolean> = _nativeAdsAllowed.asStateFlow()
+
+    private val _bannerAdsAllowed = MutableStateFlow(false)
+    val bannerAdsAllowed: StateFlow<Boolean> = _bannerAdsAllowed.asStateFlow()
+
+    // Shared Interstitial Counter
     private var eventCount = 0
 
-    // Selection cycle guard (resets when user deselects all)
-    private var selectionCycleTriggered = false
-
-    // Initialize and preload
+    // Initialize and preload (guarded against Activity recreation / rotation)
     fun initialize(activity: Activity) {
         appCtx = activity.applicationContext
         bindActivity(activity)
-        
-        // Initialize Remote Config
+
+        if (initialized) {
+            return
+        }
+        initialized = true
+
+        // Apply any already-activated Remote Config values without overwriting singleton defaults
+        try {
+            applyRemoteConfig(Firebase.remoteConfig)
+        } catch (e: Exception) {
+            Logger.w(TAG, "Initial Remote Config read failed: ${e.message}")
+        }
         fetchRemoteConfig()
 
-        // Mark that we want to show an App Open on this cold start when it's available
         pendingShowAppOpenOnLoad = true
-        // ✅ Collect consent FIRST (GDPR / AdMob policy), then initialize MobileAds
-        requestConsent(activity) {
-            MobileAds.initialize(activity.applicationContext) {
-                Logger.d(TAG, "MobileAds initialized")
-                _isMobileAdsReady.value = true
+
+        // Collect UMP consent FIRST, then initialize MobileAds only when canRequestAds() is true
+        requestConsent(activity) { canRequest ->
+            if (canRequest) {
+                initializeMobileAdsIfNeeded(activity.applicationContext)
+            } else {
+                pendingShowAppOpenOnLoad = false
+                Logger.d(TAG, "Consent does not allow requesting ads yet")
+            }
+        }
+    }
+
+    private fun initializeMobileAdsIfNeeded(context: Context) {
+        if (mobileAdsInitStarted || !_canRequestAds.value) return
+        mobileAdsInitStarted = true
+        MobileAds.initialize(context.applicationContext) {
+            Logger.d(TAG, "MobileAds initialized")
+            _isMobileAdsReady.value = true
+            refreshAdAllowedStates()
+            if (canPreloadAds()) {
                 loadInterstitial()
                 loadRewarded()
                 loadAppOpen()
@@ -148,55 +193,70 @@ object AdManager {
         }
     }
 
+    private fun canPreloadAds(): Boolean =
+        !BillingManager.isPremium.value && !DEBUG_SUPPRESS_ADS && _canRequestAds.value
+
+    private fun refreshAdAllowedStates() {
+        val allowedBase = _canRequestAds.value && adsEnabled && !DEBUG_SUPPRESS_ADS && !BillingManager.isPremium.value
+        _nativeAdsAllowed.value = allowedBase && nativeAdsEnabled
+        _bannerAdsAllowed.value = allowedBase && bannerAdsEnabled
+        _isRewardedReadyFlow.value = isRewardedReady()
+    }
+
+    private fun getRemoteBoolean(rc: FirebaseRemoteConfig, key: String, default: Boolean = true): Boolean {
+        val value = rc.getValue(key)
+        return if (value.source == FirebaseRemoteConfig.VALUE_SOURCE_REMOTE) {
+            value.asBoolean()
+        } else {
+            default
+        }
+    }
+
+    fun applyRemoteConfig(remoteConfig: FirebaseRemoteConfig) {
+        adsEnabled = getRemoteBoolean(remoteConfig, "ads_enabled", true)
+        bannerAdsEnabled = getRemoteBoolean(remoteConfig, "banner_ads_enabled", true)
+        nativeAdsEnabled = getRemoteBoolean(remoteConfig, "native_ads_enabled", true)
+        interstitialAdsEnabled = getRemoteBoolean(remoteConfig, "interstitial_ads_enabled", true)
+        rewardedAdsEnabled = getRemoteBoolean(remoteConfig, "rewarded_ads_enabled", true)
+        appOpenAdsEnabled = getRemoteBoolean(remoteConfig, "app_open_ads_enabled", true)
+        alwaysOnInterstitialEnabled = getRemoteBoolean(remoteConfig, "always_on_interstitial_enabled", true)
+        counterInterstitialEnabled = getRemoteBoolean(remoteConfig, "counter_interstitial_enabled", true)
+        val freqValue = remoteConfig.getValue("interstitial_counter_frequency")
+        interstitialFrequency = if (freqValue.source == FirebaseRemoteConfig.VALUE_SOURCE_REMOTE) {
+            freqValue.asLong().toInt().coerceAtLeast(1)
+        } else {
+            3
+        }
+        refreshAdAllowedStates()
+        if (!nativeAdsEnabled || !adsEnabled) {
+            clearNativeAds()
+        }
+        Logger.d(TAG, "Remote Config applied: adsEnabled=$adsEnabled, freq=$interstitialFrequency")
+    }
+
     private fun fetchRemoteConfig() {
         try {
-            val remoteConfig = com.google.firebase.Firebase.remoteConfig
-            val configSettings = remoteConfigSettings {
-                minimumFetchIntervalInSeconds = if (BuildConfig.DEBUG) 0 else 3600
-            }
-            remoteConfig.setConfigSettingsAsync(configSettings)
-            remoteConfig.setDefaultsAsync(mapOf(
-                "ads_enabled" to true,
-                "banner_ads_enabled" to true,
-                "native_ads_enabled" to true,
-                "interstitial_ads_enabled" to true,
-                "rewarded_ads_enabled" to true,
-                "app_open_ads_enabled" to true,
-                "always_on_interstitial_enabled" to true,
-                "counter_interstitial_enabled" to true,
-                "interstitial_counter_frequency" to 3
-            ))
-
+            val remoteConfig = Firebase.remoteConfig
             remoteConfig.fetchAndActivate().addOnCompleteListener { task ->
                 if (task.isSuccessful) {
-                    adsEnabled = remoteConfig.getBoolean("ads_enabled")
-                    bannerAdsEnabled = remoteConfig.getBoolean("banner_ads_enabled")
-                    val nativeValue = remoteConfig.getValue("native_ads_enabled")
-                    nativeAdsEnabled = if (nativeValue.source == com.google.firebase.remoteconfig.FirebaseRemoteConfig.VALUE_SOURCE_REMOTE) {
-                        nativeValue.asBoolean()
-                    } else {
-                        true
-                    }
-                    _nativeAdsAllowed.value = adsEnabled && nativeAdsEnabled && !DEBUG_SUPPRESS_ADS
-                    interstitialAdsEnabled = remoteConfig.getBoolean("interstitial_ads_enabled")
-                    rewardedAdsEnabled = remoteConfig.getBoolean("rewarded_ads_enabled")
-                    appOpenAdsEnabled = remoteConfig.getBoolean("app_open_ads_enabled")
-                    alwaysOnInterstitialEnabled = remoteConfig.getBoolean("always_on_interstitial_enabled")
-                    counterInterstitialEnabled = remoteConfig.getBoolean("counter_interstitial_enabled")
-                    interstitialFrequency = remoteConfig.getLong("interstitial_counter_frequency").toInt().coerceAtLeast(1)
-                    if (!nativeAdsEnabled || !adsEnabled) {
-                        clearNativeAds()
-                    }
-                    Logger.d(TAG, "Remote Config updated: adsEnabled=$adsEnabled, freq=$interstitialFrequency")
+                    applyRemoteConfig(remoteConfig)
                 }
             }
         } catch (e: Exception) {
-            Logger.w(TAG, "Remote Config initialization failed: ${e.message}")
+            Logger.w(TAG, "Remote Config fetch failed: ${e.message}")
         }
     }
 
     // --- UMP consent helper
-    private fun requestConsent(activity: Activity, onComplete: () -> Unit) {
+    private fun updateConsentState(consentInformation: ConsentInformation) {
+        _canRequestAds.value = consentInformation.canRequestAds()
+        _privacyOptionsRequired.value =
+            consentInformation.privacyOptionsRequirementStatus ==
+                ConsentInformation.PrivacyOptionsRequirementStatus.REQUIRED
+        refreshAdAllowedStates()
+    }
+
+    private fun requestConsent(activity: Activity, onComplete: (Boolean) -> Unit) {
         try {
             val params = ConsentRequestParameters.Builder().build()
             val consentInformation = UserMessagingPlatform.getConsentInformation(activity)
@@ -204,70 +264,84 @@ object AdManager {
                 activity,
                 params,
                 {
-                    try {
-                        if (consentInformation.isConsentFormAvailable) {
-                            UserMessagingPlatform.loadConsentForm(
-                                activity,
-                                { form ->
-                                    form.show(activity) { /* dismissed */
-                                        isPersonalizedAdsAllowed = consentInformation.consentStatus == ConsentInformation.ConsentStatus.OBTAINED
-                                        onComplete()
-                                    }
-                                },
-                                { error ->
-                                    Logger.w(TAG, "Consent form load failed: ${error.message}")
-                                    isPersonalizedAdsAllowed = consentInformation.consentStatus == ConsentInformation.ConsentStatus.OBTAINED
-                                    onComplete()
-                                }
-                            )
-                        } else {
-                            isPersonalizedAdsAllowed = consentInformation.consentStatus == ConsentInformation.ConsentStatus.OBTAINED
-                            onComplete()
+                    UserMessagingPlatform.loadAndShowConsentFormIfRequired(activity) { formError ->
+                        if (formError != null) {
+                            Logger.w(TAG, "Consent form error: ${formError.message}")
                         }
-                    } catch (e: Exception) {
-                        Logger.w(TAG, "Consent form flow failed: ${e.message}")
-                        onComplete()
+                        updateConsentState(consentInformation)
+                        onComplete(consentInformation.canRequestAds())
                     }
                 },
                 { error ->
                     Logger.w(TAG, "Consent info update failed: ${error.message}")
-                    onComplete()
+                    updateConsentState(consentInformation)
+                    onComplete(consentInformation.canRequestAds())
                 }
             )
         } catch (e: Exception) {
             Logger.w(TAG, "UMP not available or error: ${e.message}")
+            _canRequestAds.value = false
+            _privacyOptionsRequired.value = false
+            refreshAdAllowedStates()
+            onComplete(false)
+        }
+    }
+
+    fun showPrivacyOptionsForm(activity: Activity, onComplete: () -> Unit = {}) {
+        try {
+            val consentInformation = UserMessagingPlatform.getConsentInformation(activity)
+            UserMessagingPlatform.showPrivacyOptionsForm(activity) { formError ->
+                if (formError != null) {
+                    Logger.w(TAG, "Privacy options form error: ${formError.message}")
+                }
+                updateConsentState(consentInformation)
+                if (_canRequestAds.value) {
+                    initializeMobileAdsIfNeeded(activity.applicationContext)
+                }
+                onComplete()
+            }
+        } catch (e: Exception) {
+            Logger.w(TAG, "Privacy options form failed: ${e.message}")
             onComplete()
         }
     }
 
     // --- Helpers: cooldown enforcement
     private fun canShowFullScreen(): Boolean {
+        if (!_canRequestAds.value) return false
         if (!adsEnabled) return false
         if (DEBUG_SUPPRESS_ADS) return false
         if (isAdShowing) return false
         if (BillingManager.isPremium.value) return false
+        if (System.currentTimeMillis() - lastInterstitialShownMs < INTERSTITIAL_COOLDOWN_MS) return false
         return true
     }
 
-    // --- Full-screen ad rate limiting
-    private var appOpenResumeCount = 0 // Used for skip-1 logic
-    
-
-    // --- AdRequest builder honoring consent
-    private fun buildAdRequest(): AdRequest {
-        val builder = AdRequest.Builder()
-        if (!isPersonalizedAdsAllowed) {
-            val extras = Bundle()
-            extras.putString("npa", "1")
-            builder.addNetworkExtrasBundle(AdMobAdapter::class.java, extras)
-        }
-        return builder.build()
-    }
+    // --- AdRequest builder (relies on UMP TCFv2 signals)
+    private fun buildAdRequest(): AdRequest = AdRequest.Builder().build()
 
     // --- App Open
+    fun suppressNextAppOpenOnResume() {
+        suppressNextAppOpen = true
+    }
+
+    fun clearPendingAppOpen() {
+        pendingShowAppOpenOnLoad = false
+        onAppOpenAdDismissed = null
+    }
+
+    private fun isAppOpenAdFresh(): Boolean {
+        if (appOpenAd == null) return false
+        return (System.currentTimeMillis() - appOpenLoadTimeMs) < APP_OPEN_MAX_AGE_MS
+    }
+
     private fun loadAppOpen() {
         val ctx = appCtx ?: return
+        if (!canPreloadAds()) return
         if (!adsEnabled || !appOpenAdsEnabled) return
+        if (appOpenAd != null && !isAppOpenAdFresh()) {
+            appOpenAd = null
+        }
         if (appOpenAd != null || appOpenAdLoading) return
         appOpenAdLoading = true
         AppOpenAd.load(
@@ -277,21 +351,24 @@ object AdManager {
             object : AppOpenAd.AppOpenAdLoadCallback() {
                 override fun onAdLoaded(ad: AppOpenAd) {
                     appOpenAd = ad
+                    appOpenLoadTimeMs = System.currentTimeMillis()
                     appOpenAdLoading = false
                     Logger.d(TAG, "App open ad loaded")
                     if (pendingShowAppOpenOnLoad && !appOpenShownThisColdStart) {
                         pendingShowAppOpenOnLoad = false
-                        // show when available
-                        // run on UI thread via current activity if possible
                         currentActivity()?.runOnUiThread {
                             try {
                                 showAppOpenAdIfAvailable()
-                            } catch (_: Exception) {}
+                            } catch (_: Exception) {
+                                onAppOpenAdDismissed = null
+                            }
                         }
                     }
                 }
+
                 override fun onAdFailedToLoad(error: LoadAdError) {
                     appOpenAdLoading = false
+                    pendingShowAppOpenOnLoad = false
                     Logger.w(TAG, "App open ad failed: ${error.message}")
                 }
             }
@@ -300,26 +377,77 @@ object AdManager {
 
     fun isAdShowing(): Boolean = isAdShowing
 
-    fun isAppOpenReady(): Boolean = appOpenAd != null && adsEnabled && appOpenAdsEnabled && !BillingManager.isPremium.value
+    fun isAppOpenReady(): Boolean {
+        if (appOpenAd != null && !isAppOpenAdFresh()) {
+            appOpenAd = null
+            loadAppOpen()
+            return false
+        }
+        return appOpenAd != null &&
+            _canRequestAds.value &&
+            adsEnabled &&
+            appOpenAdsEnabled &&
+            !DEBUG_SUPPRESS_ADS &&
+            !BillingManager.isPremium.value
+    }
 
     fun showAppOpenAdIfAvailable(onDismiss: () -> Unit = {}) {
-        if (BillingManager.isPremium.value) {
+        pendingShowAppOpenOnLoad = false
+
+        if (suppressNextAppOpen) {
+            suppressNextAppOpen = false
+            Logger.d(TAG, "App open ad suppressed for external intent return")
+            onAppOpenAdDismissed = null
             onDismiss()
             return
         }
-        if (!adsEnabled || !appOpenAdsEnabled) { onDismiss(); return }
-        if (DEBUG_SUPPRESS_ADS) { onDismiss(); return }
+
+        if (BillingManager.isPremium.value || !_canRequestAds.value || !adsEnabled || !appOpenAdsEnabled || DEBUG_SUPPRESS_ADS) {
+            onAppOpenAdDismissed = null
+            onDismiss()
+            return
+        }
+
         if (isAdShowing) return // Don't call onDismiss if an ad is already visible
-        
-        val activity = currentActivity() ?: run { onDismiss(); return }
-        val ad = appOpenAd ?: run { onDismiss(); return }
+
+        if (!ProcessLifecycleOwner.get().lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+            Logger.d(TAG, "App open ad skipped: app is not in foreground")
+            onAppOpenAdDismissed = null
+            onDismiss()
+            return
+        }
+
+        val activity = currentActivity() ?: run {
+            onAppOpenAdDismissed = null
+            onDismiss()
+            return
+        }
+
+        if (!isAppOpenAdFresh()) {
+            appOpenAd = null
+            loadAppOpen()
+            onAppOpenAdDismissed = null
+            onDismiss()
+            return
+        }
+
+        val ad = appOpenAd ?: run {
+            onAppOpenAdDismissed = null
+            onDismiss()
+            return
+        }
 
         if (appOpenShownThisColdStart) {
-            // After cold start, we use skip-1 logic for resumes
+            if (!appOpenShowEveryResume) {
+                Logger.d(TAG, "App open ad skipped (cold-start only)")
+                onAppOpenAdDismissed = null
+                onDismiss()
+                return
+            }
             appOpenResumeCount++
             if (appOpenResumeCount % 2 == 0) {
-                // Even count -> Skip
                 Logger.d(TAG, "App open ad skipped (skip-1 logic, resume #$appOpenResumeCount)")
+                onAppOpenAdDismissed = null
                 onDismiss()
                 return
             }
@@ -330,10 +458,14 @@ object AdManager {
 
         isAdShowing = true
         appOpenWasActuallyShown = false
+        val dismissCallback = onAppOpenAdDismissed
+        onAppOpenAdDismissed = null
+
         ad.fullScreenContentCallback = object : FullScreenContentCallback() {
             override fun onAdShowedFullScreenContent() {
                 appOpenWasActuallyShown = true
             }
+
             override fun onAdDismissedFullScreenContent() {
                 isAdShowing = false
                 appOpenAd = null
@@ -341,10 +473,10 @@ object AdManager {
                 loadAppOpen()
                 onDismiss()
                 if (appOpenWasActuallyShown) {
-                    onAppOpenAdDismissed?.invoke()
-                    onAppOpenAdDismissed = null
+                    dismissCallback?.invoke()
                 }
             }
+
             override fun onAdFailedToShowFullScreenContent(error: AdError) {
                 isAdShowing = false
                 appOpenAd = null
@@ -358,6 +490,7 @@ object AdManager {
     // --- Interstitial
     private fun loadInterstitial() {
         val ctx = appCtx ?: return
+        if (!canPreloadAds()) return
         if (!adsEnabled || !interstitialAdsEnabled) return
         if (interstitialAd != null || interstitialLoading) return
         interstitialLoading = true
@@ -371,6 +504,7 @@ object AdManager {
                     interstitialLoading = false
                     Logger.d(TAG, "Interstitial loaded")
                 }
+
                 override fun onAdFailedToLoad(error: LoadAdError) {
                     interstitialLoading = false
                     Logger.w(TAG, "Interstitial failed: ${error.message}")
@@ -380,15 +514,11 @@ object AdManager {
     }
 
     fun showInterstitial(onDismiss: () -> Unit = {}, ignoreCooldown: Boolean = false) {
-        if (BillingManager.isPremium.value) {
+        if (BillingManager.isPremium.value || !_canRequestAds.value || !adsEnabled || !interstitialAdsEnabled || DEBUG_SUPPRESS_ADS) {
             onDismiss()
             return
         }
-        if (!adsEnabled || !interstitialAdsEnabled) { onDismiss(); return }
-        if (DEBUG_SUPPRESS_ADS) { onDismiss(); return }
-        
-        // Category 2 (Counter) ads must respect global cooldowns/caps.
-        // Category 1 (Always-On) bypasses the 90s cooldown but still respects the "Is Ad Showing" lock.
+
         if (!ignoreCooldown && !canShowFullScreen()) {
             onDismiss()
             return
@@ -406,13 +536,17 @@ object AdManager {
         isAdShowing = true
         ad.fullScreenContentCallback = object : FullScreenContentCallback() {
             override fun onAdShowedFullScreenContent() {
+                lastInterstitialShownMs = System.currentTimeMillis()
             }
+
             override fun onAdDismissedFullScreenContent() {
                 isAdShowing = false
                 interstitialAd = null
+                lastInterstitialShownMs = System.currentTimeMillis()
                 loadInterstitial()
                 onDismiss()
             }
+
             override fun onAdFailedToShowFullScreenContent(error: AdError) {
                 isAdShowing = false
                 interstitialAd = null
@@ -426,6 +560,7 @@ object AdManager {
     // --- Rewarded
     fun loadRewarded() {
         val ctx = appCtx ?: return
+        if (!canPreloadAds()) return
         if (!adsEnabled || !rewardedAdsEnabled) return
         if (rewardedAd != null || rewardedLoading) return
         rewardedLoading = true
@@ -437,9 +572,10 @@ object AdManager {
                 override fun onAdLoaded(ad: RewardedAd) {
                     rewardedAd = ad
                     rewardedLoading = false
-                    _isRewardedReadyFlow.value = true
+                    _isRewardedReadyFlow.value = isRewardedReady()
                     Logger.d(TAG, "Rewarded ad loaded")
                 }
+
                 override fun onAdFailedToLoad(error: LoadAdError) {
                     rewardedLoading = false
                     _isRewardedReadyFlow.value = false
@@ -449,12 +585,13 @@ object AdManager {
         )
     }
 
-    fun showRewarded(onRewardEarned: () -> Unit, onDismiss: () -> Unit = {}) {
-        if (BillingManager.isPremium.value) {
-            onRewardEarned()
-            return
-        }
-        if (!adsEnabled || !rewardedAdsEnabled) {
+    fun showRewarded(
+        activity: Activity,
+        onRewardEarned: () -> Unit,
+        onAdClosedWithoutReward: () -> Unit = {},
+        onAdUnavailable: () -> Unit = {}
+    ) {
+        if (BillingManager.isPremium.value || !adsEnabled || !rewardedAdsEnabled) {
             onRewardEarned()
             return
         }
@@ -463,32 +600,39 @@ object AdManager {
             onRewardEarned()
             return
         }
-        val activity = currentActivity() ?: run { onDismiss(); return }
+        if (!_canRequestAds.value) {
+            onAdUnavailable()
+            return
+        }
         val ad = rewardedAd
         if (ad == null || isAdShowing) {
             loadRewarded()
-            onDismiss()
+            onAdUnavailable()
             return
         }
         isAdShowing = true
         var isRewardEarned = false
         ad.fullScreenContentCallback = object : FullScreenContentCallback() {
-            override fun onAdShowedFullScreenContent() {
-            }
+            override fun onAdShowedFullScreenContent() {}
+
             override fun onAdDismissedFullScreenContent() {
                 isAdShowing = false
                 rewardedAd = null
                 _isRewardedReadyFlow.value = false
                 loadRewarded()
-                if (isRewardEarned) onRewardEarned()
-                onDismiss()
+                if (isRewardEarned) {
+                    onRewardEarned()
+                } else {
+                    onAdClosedWithoutReward()
+                }
             }
+
             override fun onAdFailedToShowFullScreenContent(error: AdError) {
                 isAdShowing = false
                 rewardedAd = null
                 _isRewardedReadyFlow.value = false
                 loadRewarded()
-                onDismiss()
+                onAdUnavailable()
             }
         }
         ad.show(activity) { _ ->
@@ -497,39 +641,90 @@ object AdManager {
         }
     }
 
-    fun isRewardedReady() = rewardedAd != null
+    fun showRewarded(onRewardEarned: () -> Unit, onDismiss: () -> Unit = {}) {
+        if (BillingManager.isPremium.value || !adsEnabled || !rewardedAdsEnabled) {
+            onRewardEarned()
+            return
+        }
+        if (DEBUG_SUPPRESS_ADS) {
+            rewardedUnlockActive = true
+            onRewardEarned()
+            return
+        }
+        val activity = currentActivity() ?: run {
+            onDismiss()
+            return
+        }
+        showRewarded(
+            activity = activity,
+            onRewardEarned = {
+                onRewardEarned()
+                onDismiss()
+            },
+            onAdClosedWithoutReward = onDismiss,
+            onAdUnavailable = onDismiss
+        )
+    }
+
+    fun isRewardedReady(): Boolean =
+        rewardedAd != null &&
+            _canRequestAds.value &&
+            adsEnabled &&
+            rewardedAdsEnabled &&
+            !DEBUG_SUPPRESS_ADS &&
+            !BillingManager.isPremium.value
 
     // --- Banner helper (returns configured AdView)
+    private fun getAdaptiveBannerWidthDp(context: Context): Int {
+        val displayMetrics = context.resources.displayMetrics
+        val widthPixels = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            try {
+                val windowManager = context.getSystemService(WindowManager::class.java)
+                if (windowManager != null) {
+                    val metrics = windowManager.currentWindowMetrics
+                    val insets = metrics.windowInsets.getInsetsIgnoringVisibility(
+                        WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout()
+                    )
+                    (metrics.bounds.width() - insets.left - insets.right).coerceAtLeast(1)
+                } else {
+                    displayMetrics.widthPixels
+                }
+            } catch (_: Exception) {
+                displayMetrics.widthPixels
+            }
+        } else {
+            displayMetrics.widthPixels
+        }
+        return (widthPixels / displayMetrics.density).toInt().coerceAtLeast(1)
+    }
+
     fun createAdaptiveBanner(
         context: Context,
         onLoaded: () -> Unit = {},
         onFailed: () -> Unit = {}
     ): AdView? {
-        if (!adsEnabled || !bannerAdsEnabled) {
+        if (!_canRequestAds.value || !adsEnabled || !bannerAdsEnabled || DEBUG_SUPPRESS_ADS || BillingManager.isPremium.value) {
             onFailed()
             return null
         }
         val adView = AdView(context).apply {
-            val displayMetrics = context.resources.displayMetrics
-            val adWidth = (displayMetrics.widthPixels / displayMetrics.density).toInt()
+            val adWidth = getAdaptiveBannerWidthDp(context)
             setAdSize(AdSize.getCurrentOrientationAnchoredAdaptiveBannerAdSize(context, adWidth))
             adUnitId = AD_UNIT_BANNER
             layoutParams = android.view.ViewGroup.LayoutParams(
                 android.view.ViewGroup.LayoutParams.MATCH_PARENT,
                 android.view.ViewGroup.LayoutParams.WRAP_CONTENT
             )
-            // Ensure the native AdView has no background/padding so the Compose
-            // layout behind it shows through and there is no visible "cover".
             setBackgroundColor(android.graphics.Color.TRANSPARENT)
             setPadding(0, 0, 0, 0)
             try {
-                // AdView extends ViewGroup; disable clipping to padding when available.
                 this.setClipToPadding(false)
             } catch (_: Exception) { /* best-effort */ }
             adListener = object : AdListener() {
                 override fun onAdLoaded() {
                     onLoaded()
                 }
+
                 override fun onAdFailedToLoad(error: LoadAdError) {
                     onFailed()
                 }
@@ -543,10 +738,34 @@ object AdManager {
 
     // --- Native Advanced Ads for App List
     fun isNativeAdEnabled(): Boolean =
-        adsEnabled && nativeAdsEnabled && !DEBUG_SUPPRESS_ADS && !BillingManager.isPremium.value
+        _canRequestAds.value && adsEnabled && nativeAdsEnabled && !DEBUG_SUPPRESS_ADS && !BillingManager.isPremium.value
 
     fun preloadNativeAd(slotKey: String) {
         getOrLoadNativeAd(slotKey) { /* warm cache */ }
+    }
+
+    fun acquireNativeAd(slotKey: String, onResult: (NativeAd?) -> Unit) {
+        boundNativeSlots.add(slotKey)
+        getOrLoadNativeAd(slotKey, onResult)
+    }
+
+    fun releaseNativeAd(slotKey: String) {
+        boundNativeSlots.remove(slotKey)
+        boundEvictedAds.remove(slotKey)?.destroy()
+    }
+
+    private fun evictIfNeeded() {
+        while (nativeAdSlots.size > MAX_CACHED_NATIVE_ADS) {
+            val eldest = nativeAdSlots.entries.firstOrNull() ?: break
+            val eldestKey = eldest.key
+            val eldestAd = nativeAdSlots.remove(eldestKey) ?: continue
+            if (eldestKey in boundNativeSlots) {
+                // Defer destruction until the NativeAdView unbinds this slot
+                boundEvictedAds.put(eldestKey, eldestAd)?.destroy()
+            } else {
+                eldestAd.destroy()
+            }
+        }
     }
 
     fun getOrLoadNativeAd(slotKey: String, onResult: (NativeAd?) -> Unit) {
@@ -579,7 +798,7 @@ object AdManager {
 
         val adLoader = AdLoader.Builder(ctx, AD_UNIT_NATIVE)
             .forNativeAd { nativeAd ->
-                android.os.Handler(android.os.Looper.getMainLooper()).post {
+                Handler(Looper.getMainLooper()).post {
                     if (!isNativeAdEnabled()) {
                         nativeAd.destroy()
                         loadingNativeSlots.remove(slotKey)
@@ -590,18 +809,19 @@ object AdManager {
                     loadingNativeSlots.remove(slotKey)
                     val previous = nativeAdSlots.put(slotKey, nativeAd)
                     if (previous != null && previous !== nativeAd) {
-                        previous.destroy()
+                        if (slotKey in boundNativeSlots) {
+                            boundEvictedAds.put(slotKey, previous)?.destroy()
+                        } else {
+                            previous.destroy()
+                        }
                     }
-                    while (nativeAdSlots.size > MAX_CACHED_NATIVE_ADS) {
-                        val eldestKey = nativeAdSlots.entries.firstOrNull()?.key ?: break
-                        nativeAdSlots.remove(eldestKey)?.destroy()
-                    }
+                    evictIfNeeded()
                     nativeSlotCallbacks.remove(slotKey)?.forEach { it(nativeAd) }
                 }
             }
             .withAdListener(object : AdListener() {
                 override fun onAdFailedToLoad(error: LoadAdError) {
-                    android.os.Handler(android.os.Looper.getMainLooper()).post {
+                    Handler(Looper.getMainLooper()).post {
                         Logger.w(TAG, "Native ad failed for slot=$slotKey: ${error.message}")
                         loadingNativeSlots.remove(slotKey)
                         nativeSlotCallbacks.remove(slotKey)?.forEach { it(null) }
@@ -617,26 +837,29 @@ object AdManager {
     fun clearNativeAds() {
         loadingNativeSlots.clear()
         nativeSlotCallbacks.clear()
+        boundNativeSlots.clear()
         nativeAdSlots.values.forEach { it.destroy() }
         nativeAdSlots.clear()
+        boundEvictedAds.values.forEach { it.destroy() }
+        boundEvictedAds.clear()
     }
 
-    // --- Category 1: Always-On Method
+    // --- Category 1: Always-On Method (natural task-completion boundaries)
     fun showInterstitialAlwaysOn(onDismiss: () -> Unit = {}) {
-        if (BillingManager.isPremium.value) {
+        if (BillingManager.isPremium.value || !_canRequestAds.value || !adsEnabled || !interstitialAdsEnabled || !alwaysOnInterstitialEnabled || DEBUG_SUPPRESS_ADS) {
             onDismiss()
             return
         }
-        if (!adsEnabled || !interstitialAdsEnabled || !alwaysOnInterstitialEnabled) { onDismiss(); return }
-        if (isAdShowing) { onDismiss(); return }
-        // Show immediately — no cooldown for Always-On
+        if (isAdShowing) {
+            onDismiss()
+            return
+        }
         showInterstitial(onDismiss, ignoreCooldown = true)
     }
 
-    // --- Category 2: Counter Method
+    // --- Category 2: Counter Method (restricted to task-completion boundaries)
     private fun recordCounterEvent(onDismiss: () -> Unit = {}) {
-        if (!adsEnabled || !interstitialAdsEnabled || !counterInterstitialEnabled) {
-            Logger.d(TAG, "Counter event ignored: adsEnabled=$adsEnabled, interstitialAdsEnabled=$interstitialAdsEnabled, counterInterstitialEnabled=$counterInterstitialEnabled")
+        if (!adsEnabled || !interstitialAdsEnabled || !counterInterstitialEnabled || !_canRequestAds.value || BillingManager.isPremium.value || DEBUG_SUPPRESS_ADS) {
             onDismiss()
             return
         }
@@ -646,77 +869,88 @@ object AdManager {
         if (shouldShow && !isAdShowing) {
             showInterstitial(onDismiss)
         } else {
-            if (isAdShowing) Logger.d(TAG, "Counter event suppressed: Ad is already showing")
             onDismiss()
         }
     }
 
-    fun onHomeRefreshTapped() {
-        recordCounterEvent()
-    }
-
-    fun onHistoryRefreshTapped() {
-        // Only removing the interstitial counter call as per plan
-    }
-
-    fun onSelectionChanged(newCount: Int) {
-        if (newCount == 0) selectionCycleTriggered = false
-        if (newCount >= 3 && !selectionCycleTriggered) {
-            selectionCycleTriggered = true
-            recordCounterEvent()
+    // --- Clean task-completion boundary triggers
+    fun onUninstallConfirmed(wasRemoved: Boolean, onDismiss: () -> Unit = {}) {
+        if (wasRemoved) {
+            showInterstitialAlwaysOn(onDismiss)
+        } else {
+            onDismiss()
         }
     }
 
-    fun onSelectAll() {
-        selectionCycleTriggered = true
-        recordCounterEvent()
+    fun onExtractApkCompleted(onDismiss: () -> Unit = {}) {
+        recordCounterEvent(onDismiss)
     }
 
-    fun onTabSwitchedByClick() {
-        recordCounterEvent()
-    }
-
-    fun onTabSwitchedBySwipe() {
-        recordCounterEvent()
+    fun onCleanCompleted(onDismiss: () -> Unit = {}) {
+        showInterstitialAlwaysOn(onDismiss)
     }
 
     fun onEnteredSettings() {
-        loadInterstitial()
+        if (canPreloadAds()) {
+            loadInterstitial()
+        }
     }
 
-    fun onNavigatedHomeFromSettings() {
-        recordCounterEvent()
-    }
+    // --- Backward-compatible / deprecated triggers
+    @Deprecated("Unexpected UI trigger removed; no-op")
+    fun onHomeRefreshTapped() {}
 
+    fun onHistoryRefreshTapped() {}
+
+    @Deprecated("Unexpected UI trigger removed; no-op")
+    fun onSelectionChanged(newCount: Int) {}
+
+    @Deprecated("Unexpected UI trigger removed; no-op")
+    fun onSelectAll() {}
+
+    @Deprecated("Unexpected UI trigger removed; no-op")
+    fun onTabSwitchedByClick() {}
+
+    @Deprecated("Unexpected UI trigger removed; no-op")
+    fun onTabSwitchedBySwipe() {}
+
+    @Deprecated("Unexpected UI trigger removed; no-op")
+    fun onNavigatedHomeFromSettings() {}
+
+    @Deprecated("Unexpected UI trigger removed; no-op")
+    fun onSwipeToRefresh() {}
+
+    @Deprecated("Use onExtractApkCompleted(onDismiss)", ReplaceWith("onExtractApkCompleted(onDismiss)"))
     fun onExtractApkSuccess(onDismiss: () -> Unit = {}) {
-        recordCounterEvent(onDismiss)
+        onExtractApkCompleted(onDismiss)
     }
 
     fun onNavigateToHistory(onDismiss: () -> Unit = {}) {
         onDismiss()
     }
 
+    @Deprecated("Use onCleanCompleted(onDismiss)", ReplaceWith("onCleanCompleted(onDismiss)"))
     fun onCleanFinishedDone(onDismiss: () -> Unit = {}) {
-        showInterstitialAlwaysOn(onDismiss)
+        onCleanCompleted(onDismiss)
     }
 
+    @Deprecated("Unexpected UI trigger removed; no-op")
     fun onOptimizedScreenDone(onDismiss: () -> Unit = {}) {
-        recordCounterEvent(onDismiss)
+        onDismiss()
     }
 
+    @Deprecated("Unexpected UI trigger removed; no-op")
     fun onCleanFinishedCancel(onDismiss: () -> Unit = {}) {
-        recordCounterEvent(onDismiss)
+        onDismiss()
     }
 
+    @Deprecated("Use onUninstallConfirmed(wasRemoved, onDismiss)")
     fun onSingleUninstallFromBar(onDismiss: () -> Unit = {}) {
         recordCounterEvent(onDismiss)
     }
 
+    @Deprecated("Use onUninstallConfirmed(wasRemoved, onDismiss)")
     fun onUninstallConfirmed(onDismiss: () -> Unit = {}) {
         showInterstitialAlwaysOn(onDismiss)
-    }
-
-    fun onSwipeToRefresh() {
-        recordCounterEvent()
     }
 }

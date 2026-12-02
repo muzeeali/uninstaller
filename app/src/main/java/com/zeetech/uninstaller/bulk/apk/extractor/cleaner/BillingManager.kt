@@ -2,9 +2,19 @@ package com.zeetech.uninstaller.bulk.apk.extractor.cleaner
 
 import android.app.Activity
 import android.content.Context
-import android.util.Log
-import android.widget.Toast
-import com.android.billingclient.api.*
+import android.os.Build
+import android.os.Bundle
+import com.android.billingclient.api.AcknowledgePurchaseParams
+import com.android.billingclient.api.BillingClient
+import com.android.billingclient.api.BillingClientStateListener
+import com.android.billingclient.api.BillingFlowParams
+import com.android.billingclient.api.BillingResult
+import com.android.billingclient.api.PendingPurchasesParams
+import com.android.billingclient.api.ProductDetails
+import com.android.billingclient.api.Purchase
+import com.android.billingclient.api.PurchasesUpdatedListener
+import com.android.billingclient.api.QueryProductDetailsParams
+import com.android.billingclient.api.QueryPurchasesParams
 import com.google.firebase.analytics.FirebaseAnalytics
 import com.google.firebase.analytics.ktx.analytics
 import com.google.firebase.ktx.Firebase
@@ -13,31 +23,49 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import java.time.LocalDate
+import java.time.Period
+import java.time.temporal.ChronoUnit
 
 object BillingManager : PurchasesUpdatedListener {
     private const val TAG = "BillingManager"
     private const val PREFS_NAME = "surgical_uninstaller_prefs"
     private const val KEY_IS_PREMIUM = "is_premium"
 
+    private const val MAX_RECONNECT_ATTEMPTS = 5
+    private const val RECONNECT_BASE_DELAY_MS = 2_000L
+    private const val MAX_ACK_ATTEMPTS = 3
+    private const val ACK_BASE_DELAY_MS = 1_000L
+    private const val RESTORE_TIMEOUT_MS = 15_000L
+
+    private var appContext: Context? = null
+    private var isInitialized = false
     private lateinit var billingClient: BillingClient
+    private lateinit var firebaseAnalytics: FirebaseAnalytics
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+
+    private var priceLoadTimeoutJob: Job? = null
+    private var reconnectJob: Job? = null
+    private var restoreTimeoutJob: Job? = null
+    private var reconnectAttempt = 0
 
     // Exposed as a StateFlow so the paywall UI can react the moment billing connects.
     private val _isBillingReady = MutableStateFlow(false)
     val isBillingReadyFlow = _isBillingReady.asStateFlow()
     val isBillingReady: Boolean get() = _isBillingReady.value
 
-    private lateinit var firebaseAnalytics: FirebaseAnalytics
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
-
-    // Tracked so we can cancel the previous timeout when reconnecting,
-    // preventing both coroutine leaks and false "prices loaded" signals.
-    private var priceLoadTimeoutJob: Job? = null
-
     private val _isPremium = MutableStateFlow(false)
     val isPremium = _isPremium.asStateFlow()
+
+    private val _hasCompletedInitialQuery = MutableStateFlow(false)
+    val hasCompletedInitialQuery = _hasCompletedInitialQuery.asStateFlow()
+
+    private val _activeSubscriptionProductId = MutableStateFlow<String?>(null)
+    val activeSubscriptionProductId = _activeSubscriptionProductId.asStateFlow()
 
     private val _productPrices = MutableStateFlow<Map<String, String>>(emptyMap())
     val productPrices = _productPrices.asStateFlow()
@@ -46,6 +74,7 @@ object BillingManager : PurchasesUpdatedListener {
         val productId: String,
         val formattedPrice: String,
         val priceAmountMicros: Long,
+        val priceCurrencyCode: String,
         val hasFreeTrial: Boolean,
         val freeTrialDays: Int,
         val offerToken: String
@@ -54,18 +83,30 @@ object BillingManager : PurchasesUpdatedListener {
     private val _planOffers = MutableStateFlow<Map<String, PlanOfferInfo>>(emptyMap())
     val planOffers = _planOffers.asStateFlow()
 
-    // True once real prices have been fetched from the Play Billing client
+    private val cachedProductDetails = mutableMapOf<String, ProductDetails>()
+
+    // True once real prices have been fetched from the Play Billing client (or timed out)
     private val _pricesLoaded = MutableStateFlow(false)
     val pricesLoaded = _pricesLoaded.asStateFlow()
 
+    private val _priceLoadError = MutableStateFlow(false)
+    val priceLoadError = _priceLoadError.asStateFlow()
+
     private val _isRestoring = MutableStateFlow(false)
     val isRestoring = _isRestoring.asStateFlow()
+
+    private val _isPurchasePending = MutableStateFlow(false)
+    val isPurchasePending = _isPurchasePending.asStateFlow()
 
     // null = no pending message; non-null = show snackbar with this text
     private val _restoreResult = MutableStateFlow<String?>(null)
     val restoreResult = _restoreResult.asStateFlow()
 
+    private val _purchaseStatusMessage = MutableStateFlow<String?>(null)
+    val purchaseStatusMessage = _purchaseStatusMessage.asStateFlow()
+
     fun clearRestoreResult() { _restoreResult.value = null }
+    fun clearPurchaseStatusMessage() { _purchaseStatusMessage.value = null }
 
     // Production Product IDs
     const val PRODUCT_MONTHLY = "com.zeetech.uninstaller.monthly"
@@ -74,19 +115,32 @@ object BillingManager : PurchasesUpdatedListener {
 
     var DEBUG_FORCE_PREMIUM = false
         set(value) {
+            if (!BuildConfig.DEBUG) return
             field = value
             if (value) _isPremium.value = true
         }
 
     fun initialize(context: Context) {
+        val appCtx = context.applicationContext
+        appContext = appCtx
+
+        if (isInitialized && ::billingClient.isInitialized) {
+            if (!isBillingReady && reconnectJob?.isActive != true) {
+                connectToPlayBilling()
+            }
+            return
+        }
+        isInitialized = true
         firebaseAnalytics = Firebase.analytics
 
-        // Load from cache first for immediate UI update
-        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        _isPremium.value = prefs.getBoolean(KEY_IS_PREMIUM, false) || DEBUG_FORCE_PREMIUM
+        // Load from cache first for immediate UI update (never persist debug override)
+        val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        _isPremium.value = prefs.getBoolean(KEY_IS_PREMIUM, false) ||
+            (BuildConfig.DEBUG && DEBUG_FORCE_PREMIUM)
 
-        billingClient = BillingClient.newBuilder(context)
+        billingClient = BillingClient.newBuilder(appCtx)
             .setListener(this)
+            .enableAutoServiceReconnection()
             .enablePendingPurchases(
                 PendingPurchasesParams.newBuilder()
                     .enableOneTimeProducts()
@@ -97,76 +151,105 @@ object BillingManager : PurchasesUpdatedListener {
 
         connectToPlayBilling()
 
-        // Fetch Force Premium Flag
-        val remoteConfig = FirebaseRemoteConfig.getInstance()
-        remoteConfig.fetchAndActivate().addOnCompleteListener { task ->
-            if (task.isSuccessful) {
-                if (remoteConfig.getBoolean("force_premium_enabled")) {
-                    updatePremiumStatus(true)
+        // Force Premium Remote Config flag is strictly restricted to debug builds
+        if (BuildConfig.DEBUG) {
+            val remoteConfig = FirebaseRemoteConfig.getInstance()
+            remoteConfig.fetchAndActivate().addOnCompleteListener { task ->
+                if (task.isSuccessful && remoteConfig.getBoolean("force_premium_enabled")) {
+                    DEBUG_FORCE_PREMIUM = true
                 }
             }
         }
     }
 
     private fun connectToPlayBilling() {
-        // Cancel any previously running timeout to prevent coroutine leaks
-        // and to avoid a stale timeout falsely marking prices as loaded.
         priceLoadTimeoutJob?.cancel()
         priceLoadTimeoutJob = scope.launch {
-            kotlinx.coroutines.delay(10000)
+            delay(10_000L)
             if (!_pricesLoaded.value) {
-                Log.w(TAG, "Billing setup timed out. Force marking prices as loaded.")
+                Logger.w(TAG, "Billing setup timed out.")
                 _pricesLoaded.value = true
+                if (_productPrices.value.isEmpty()) {
+                    _priceLoadError.value = true
+                }
             }
         }
 
         billingClient.startConnection(object : BillingClientStateListener {
             override fun onBillingSetupFinished(billingResult: BillingResult) {
-                if (billingResult.responseCode == BillingClient.BillingResponseCode.OK) {
-                    Log.d(TAG, "Billing setup finished")
-                    priceLoadTimeoutJob?.cancel() // Billing connected — timeout no longer needed
-                    _isBillingReady.value = true
-                    queryPurchases()
-                    fetchProductDetails()
-                } else {
-                    Log.e(TAG, "Billing setup failed with response code: ${billingResult.responseCode}")
-                    _isBillingReady.value = false
-                    _pricesLoaded.value = true
+                scope.launch {
+                    if (billingResult.responseCode == BillingClient.BillingResponseCode.OK) {
+                        Logger.d(TAG, "Billing setup finished")
+                        reconnectAttempt = 0
+                        reconnectJob?.cancel()
+                        priceLoadTimeoutJob?.cancel()
+                        _isBillingReady.value = true
+                        queryPurchases()
+                        fetchProductDetails()
+                    } else {
+                        Logger.e(TAG, "Billing setup failed with response code: ${billingResult.responseCode}")
+                        _isBillingReady.value = false
+                        _pricesLoaded.value = true
+                        if (_productPrices.value.isEmpty()) {
+                            _priceLoadError.value = true
+                        }
+                    }
                 }
             }
 
             override fun onBillingServiceDisconnected() {
-                Log.d(TAG, "Billing service disconnected — scheduling reconnect")
+                Logger.d(TAG, "Billing service disconnected — scheduling bounded reconnect")
                 _isBillingReady.value = false
-                scope.launch {
-                    kotlinx.coroutines.delay(3000)
-                    connectToPlayBilling()
-                }
+                scheduleReconnect()
             }
         })
     }
 
+    private fun scheduleReconnect() {
+        if (reconnectAttempt >= MAX_RECONNECT_ATTEMPTS) {
+            Logger.w(TAG, "Max billing reconnect attempts ($MAX_RECONNECT_ATTEMPTS) reached.")
+            return
+        }
+        val attempt = reconnectAttempt
+        reconnectAttempt++
+        val delayMs = RECONNECT_BASE_DELAY_MS * (1L shl attempt.coerceAtMost(4))
+        reconnectJob?.cancel()
+        reconnectJob = scope.launch {
+            delay(delayMs)
+            if (!isBillingReady && ::billingClient.isInitialized) {
+                connectToPlayBilling()
+            }
+        }
+    }
+
     fun queryPurchases() {
-        // Use isBillingReady (StateFlow-backed) for consistency
         if (!isBillingReady) return
 
-        // Collect both SUBS + INAPP results before calling updatePremiumStatus
-        // to avoid race-condition where one query transiently revokes premium.
-        // All state mutation happens on Main to eliminate threading races.
-        var subsResult: List<Purchase>? = null
-        var inappsResult: List<Purchase>? = null
+        // Only update entitlement when BOTH SUBS and INAPP queries return OK.
+        // On transient error, preserve existing cached entitlement.
+        var subsOk: Boolean? = null
+        var inappsOk: Boolean? = null
+        var subsList: List<Purchase> = emptyList()
+        var inappsList: List<Purchase> = emptyList()
 
         fun tryProcess() {
-            val subs = subsResult ?: return   // wait until both are ready
-            val inapps = inappsResult ?: return
-            processPurchases(subs + inapps)
+            val sOk = subsOk ?: return
+            val iOk = inappsOk ?: return
+            _hasCompletedInitialQuery.value = true
+            if (sOk && iOk) {
+                processPurchases(subsList + inappsList)
+            } else {
+                Logger.w(TAG, "queryPurchases: preserving cached entitlement (subsOk=$sOk, inappsOk=$iOk)")
+            }
         }
 
         billingClient.queryPurchasesAsync(
             QueryPurchasesParams.newBuilder().setProductType(BillingClient.ProductType.SUBS).build()
         ) { result, purchases ->
             scope.launch {
-                subsResult = if (result.responseCode == BillingClient.BillingResponseCode.OK) purchases else emptyList()
+                val ok = result.responseCode == BillingClient.BillingResponseCode.OK
+                subsOk = ok
+                if (ok) subsList = purchases
                 tryProcess()
             }
         }
@@ -175,7 +258,9 @@ object BillingManager : PurchasesUpdatedListener {
             QueryPurchasesParams.newBuilder().setProductType(BillingClient.ProductType.INAPP).build()
         ) { result, purchases ->
             scope.launch {
-                inappsResult = if (result.responseCode == BillingClient.BillingResponseCode.OK) purchases else emptyList()
+                val ok = result.responseCode == BillingClient.BillingResponseCode.OK
+                inappsOk = ok
+                if (ok) inappsList = purchases
                 tryProcess()
             }
         }
@@ -183,87 +268,163 @@ object BillingManager : PurchasesUpdatedListener {
 
     private fun processPurchases(purchases: List<Purchase>) {
         var premiumActive = false
+        var hasPending = false
+        var activeSubId: String? = null
+
         for (purchase in purchases) {
-            if (purchase.purchaseState == Purchase.PurchaseState.PURCHASED) {
-                premiumActive = true
-                if (!purchase.isAcknowledged) {
-                    acknowledgePurchase(purchase)
+            when (purchase.purchaseState) {
+                Purchase.PurchaseState.PURCHASED -> {
+                    premiumActive = true
+                    val subId = purchase.products.firstOrNull {
+                        it == PRODUCT_MONTHLY || it == PRODUCT_YEARLY
+                    }
+                    if (subId != null && activeSubId == null) {
+                        activeSubId = subId
+                    }
+                    if (!purchase.isAcknowledged) {
+                        acknowledgePurchase(purchase)
+                    }
+                }
+                Purchase.PurchaseState.PENDING -> {
+                    hasPending = true
+                    Logger.d(TAG, "Purchase is pending: ${purchase.products}")
+                }
+                else -> {
+                    Logger.d(TAG, "Purchase in state ${purchase.purchaseState}: ${purchase.products}")
                 }
             }
         }
 
-        // Update state and cache
+        _activeSubscriptionProductId.value = if (premiumActive) activeSubId else null
+        _isPurchasePending.value = hasPending
+        if (hasPending && !premiumActive) {
+            _purchaseStatusMessage.value = appContext?.getString(R.string.billing_purchase_pending)
+        }
+
         updatePremiumStatus(premiumActive)
     }
 
-    private fun acknowledgePurchase(purchase: Purchase) {
+    private fun acknowledgePurchase(purchase: Purchase, attempt: Int = 1) {
         val params = AcknowledgePurchaseParams.newBuilder()
             .setPurchaseToken(purchase.purchaseToken)
             .build()
         billingClient.acknowledgePurchase(params) { result ->
-            if (result.responseCode == BillingClient.BillingResponseCode.OK) {
-                Log.d(TAG, "Purchase acknowledged")
+            scope.launch {
+                if (result.responseCode == BillingClient.BillingResponseCode.OK) {
+                    Logger.d(TAG, "Purchase acknowledged (attempt $attempt)")
+                } else if (attempt < MAX_ACK_ATTEMPTS) {
+                    val delayMs = ACK_BASE_DELAY_MS * (1L shl (attempt - 1))
+                    Logger.w(TAG, "Acknowledge failed (code=${result.responseCode}), retrying in ${delayMs}ms (attempt $attempt)")
+                    delay(delayMs)
+                    acknowledgePurchase(purchase, attempt + 1)
+                } else {
+                    Logger.e(TAG, "Failed to acknowledge purchase after $MAX_ACK_ATTEMPTS attempts: ${result.responseCode} ${result.debugMessage}")
+                }
             }
         }
     }
 
     override fun onPurchasesUpdated(billingResult: BillingResult, purchases: List<Purchase>?) {
-        if (billingResult.responseCode == BillingClient.BillingResponseCode.OK && purchases != null) {
-            processPurchases(purchases)
-            logPurchaseEvent(purchases)
-        } else if (billingResult.responseCode == BillingClient.BillingResponseCode.USER_CANCELED) {
-            Log.d(TAG, "User canceled purchase")
+        scope.launch {
+            when (billingResult.responseCode) {
+                BillingClient.BillingResponseCode.OK -> {
+                    if (purchases != null) {
+                        processPurchases(purchases)
+                        val completedPurchases = purchases.filter {
+                            it.purchaseState == Purchase.PurchaseState.PURCHASED
+                        }
+                        if (completedPurchases.isNotEmpty()) {
+                            logPurchaseEvent(completedPurchases)
+                        }
+                    }
+                }
+                BillingClient.BillingResponseCode.USER_CANCELED -> {
+                    Logger.d(TAG, "User canceled purchase")
+                }
+                BillingClient.BillingResponseCode.ITEM_ALREADY_OWNED -> {
+                    Logger.d(TAG, "Item already owned — querying purchases")
+                    _purchaseStatusMessage.value = appContext?.getString(R.string.billing_item_already_owned)
+                    queryPurchases()
+                }
+                else -> {
+                    Logger.e(TAG, "Purchase failed: ${billingResult.responseCode} ${billingResult.debugMessage}")
+                    _purchaseStatusMessage.value = appContext?.getString(R.string.billing_error_purchase_failed)
+                }
+            }
         }
     }
 
     private fun updatePremiumStatus(active: Boolean) {
-        val finalStatus = active || DEBUG_FORCE_PREMIUM
+        val finalStatus = active || (BuildConfig.DEBUG && DEBUG_FORCE_PREMIUM)
         _isPremium.value = finalStatus
 
-        // Always persist so the cache is correct on every evaluation,
-        // including first-run where the old value equals the new value.
-        val ctx = AdManager.getAppContext()
-        ctx?.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            ?.edit()?.putBoolean(KEY_IS_PREMIUM, finalStatus)?.apply()
+        // Persist only verified Play Billing entitlement (`active`), never debug overrides
+        appContext?.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            ?.edit()?.putBoolean(KEY_IS_PREMIUM, active)?.apply()
 
-        // Update Firebase User Property
-        firebaseAnalytics.setUserProperty("premium_status", if (finalStatus) "premium" else "basic")
+        if (::firebaseAnalytics.isInitialized) {
+            firebaseAnalytics.setUserProperty("premium_status", if (finalStatus) "premium" else "basic")
+        }
     }
 
     fun fetchProductDetails(silent: Boolean = false) {
-        // Guard: do nothing if billing isn't connected — avoids stuck shimmer
         if (!isBillingReady) return
 
-        // Show shimmer only when prices haven't been loaded yet or non-silent refresh is requested
         if (!silent || !_pricesLoaded.value) {
             _pricesLoaded.value = false
         }
 
         val subProducts = listOf(
-            QueryProductDetailsParams.Product.newBuilder().setProductId(PRODUCT_MONTHLY).setProductType(BillingClient.ProductType.SUBS).build(),
-            QueryProductDetailsParams.Product.newBuilder().setProductId(PRODUCT_YEARLY).setProductType(BillingClient.ProductType.SUBS).build()
+            QueryProductDetailsParams.Product.newBuilder()
+                .setProductId(PRODUCT_MONTHLY)
+                .setProductType(BillingClient.ProductType.SUBS)
+                .build(),
+            QueryProductDetailsParams.Product.newBuilder()
+                .setProductId(PRODUCT_YEARLY)
+                .setProductType(BillingClient.ProductType.SUBS)
+                .build()
         )
 
         val subsParams = QueryProductDetailsParams.newBuilder().setProductList(subProducts).build()
         billingClient.queryProductDetailsAsync(subsParams) { result, queryResult ->
             scope.launch {
-                val newPrices = mutableMapOf<String, String>()
-                val newOffers = mutableMapOf<String, PlanOfferInfo>()
                 if (result.responseCode == BillingClient.BillingResponseCode.OK) {
+                    val newPrices = mutableMapOf<String, String>()
+                    val newOffers = mutableMapOf<String, PlanOfferInfo>()
                     queryResult.productDetailsList.forEach { details: ProductDetails ->
+                        cachedProductDetails[details.productId] = details
                         val offerInfo = extractPlanOfferInfo(details)
                         if (offerInfo != null) {
                             newPrices[details.productId] = offerInfo.formattedPrice
                             newOffers[details.productId] = offerInfo
                         }
                     }
+                    if (newPrices.isNotEmpty()) {
+                        _productPrices.value = newPrices.toMap()
+                        _planOffers.value = newOffers.toMap()
+                        _priceLoadError.value = false
+                    } else if (_productPrices.value.isEmpty()) {
+                        _priceLoadError.value = true
+                    }
                 } else {
-                    Log.e(TAG, "Failed to fetch subscriptions details: ${result.responseCode}, ${result.debugMessage}")
+                    Logger.e(TAG, "Failed to fetch subscriptions details: ${result.responseCode}, ${result.debugMessage}")
+                    // Preserve cached _productPrices / _planOffers on transient error
+                    if (_productPrices.value.isEmpty()) {
+                        _priceLoadError.value = true
+                    }
                 }
-                _productPrices.value = newPrices.toMap()
-                _planOffers.value = newOffers.toMap()
                 _pricesLoaded.value = true
             }
+        }
+    }
+
+    fun retryFetchProductDetails() {
+        _priceLoadError.value = false
+        if (!isBillingReady) {
+            reconnectAttempt = 0
+            connectToPlayBilling()
+        } else {
+            fetchProductDetails(silent = false)
         }
     }
 
@@ -271,32 +432,52 @@ object BillingManager : PurchasesUpdatedListener {
         val offers = details.subscriptionOfferDetails ?: return null
         offers.forEachIndexed { index, offer ->
             val phasesDesc = offer.pricingPhases.pricingPhaseList.joinToString(" -> ") { p ->
-                "${p.formattedPrice}(${p.priceAmountMicros}/${p.billingPeriod})"
+                "${p.formattedPrice}(${p.priceAmountMicros}/${p.billingPeriod}/rec=${p.recurrenceMode})"
             }
-            Log.d(TAG, "Product=${details.productId} offer[$index] basePlan=${offer.basePlanId} offerId=${offer.offerId} phases=[$phasesDesc]")
+            Logger.d(TAG, "Product=${details.productId} offer[$index] basePlan=${offer.basePlanId} offerId=${offer.offerId} tags=${offer.offerTags} phases=[$phasesDesc]")
         }
-        val trialOffer = offers.firstOrNull { offer ->
-            offer.pricingPhases.pricingPhaseList.any { phase -> phase.priceAmountMicros == 0L }
-        }
+
+        // Base recurring offer: has an INFINITE_RECURRING paid phase and no free-trial phase
         val baseOffer = offers.firstOrNull { offer ->
-            offer.pricingPhases.pricingPhaseList.none { phase -> phase.priceAmountMicros == 0L }
+            val phases = offer.pricingPhases.pricingPhaseList
+            phases.any { it.recurrenceMode == ProductDetails.RecurrenceMode.INFINITE_RECURRING && it.priceAmountMicros > 0L } &&
+                phases.none { it.priceAmountMicros == 0L } &&
+                offer.offerId == null
+        } ?: offers.firstOrNull { offer ->
+            val phases = offer.pricingPhases.pricingPhaseList
+            phases.any { it.recurrenceMode == ProductDetails.RecurrenceMode.INFINITE_RECURRING && it.priceAmountMicros > 0L } &&
+                phases.none { it.priceAmountMicros == 0L }
         } ?: offers.firstOrNull()
+
+        // Free trial offer: explicitly has a 0-price phase (distinguished from paid introductory FINITE_RECURRING)
+        // Prefer offers tagged with "free-trial" or "trial" if multiple exist.
+        val trialOffers = offers.filter { offer ->
+            val phases = offer.pricingPhases.pricingPhaseList
+            phases.any { it.priceAmountMicros == 0L } &&
+                phases.any { it.recurrenceMode == ProductDetails.RecurrenceMode.INFINITE_RECURRING && it.priceAmountMicros > 0L }
+        }
+        val trialOffer = trialOffers.firstOrNull { offer ->
+            offer.offerTags.any { it.contains("trial", ignoreCase = true) }
+        } ?: trialOffers.firstOrNull()
 
         val preferredOffer = trialOffer ?: baseOffer ?: return null
         val trialPhase = trialOffer?.pricingPhases?.pricingPhaseList
             ?.firstOrNull { it.priceAmountMicros == 0L }
         val paidPhase = preferredOffer.pricingPhases.pricingPhaseList
-            .lastOrNull { it.priceAmountMicros > 0L }
-            ?: baseOffer?.pricingPhases?.pricingPhaseList?.firstOrNull { it.priceAmountMicros > 0L }
+            .lastOrNull { it.recurrenceMode == ProductDetails.RecurrenceMode.INFINITE_RECURRING && it.priceAmountMicros > 0L }
+            ?: preferredOffer.pricingPhases.pricingPhaseList.lastOrNull { it.priceAmountMicros > 0L }
+            ?: baseOffer?.pricingPhases?.pricingPhaseList?.lastOrNull { it.priceAmountMicros > 0L }
             ?: return null
 
         val trialDays = parseIsoPeriodToDays(trialPhase?.billingPeriod)
-        Log.d(TAG, "Selected for ${details.productId}: price=${paidPhase.formattedPrice}, trialDays=$trialDays, hasTrial=${trialPhase != null && trialDays > 0}")
+        val hasFreeTrial = trialPhase != null && trialDays > 0
+        Logger.d(TAG, "Selected for ${details.productId}: basePlan=${preferredOffer.basePlanId}, price=${paidPhase.formattedPrice}, trialDays=$trialDays, hasTrial=$hasFreeTrial")
         return PlanOfferInfo(
             productId = details.productId,
             formattedPrice = paidPhase.formattedPrice,
             priceAmountMicros = paidPhase.priceAmountMicros,
-            hasFreeTrial = trialPhase != null && trialDays > 0,
+            priceCurrencyCode = paidPhase.priceCurrencyCode,
+            hasFreeTrial = hasFreeTrial,
             freeTrialDays = trialDays,
             offerToken = preferredOffer.offerToken
         )
@@ -304,7 +485,17 @@ object BillingManager : PurchasesUpdatedListener {
 
     private fun parseIsoPeriodToDays(period: String?): Int {
         if (period.isNullOrBlank()) return 0
-        val match = Regex("^P(\\d+)([DWMY])$", RegexOption.IGNORE_CASE).matchEntire(period.trim()) ?: return 0
+        val trimmed = period.trim()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            try {
+                val parsed = Period.parse(trimmed)
+                val today = LocalDate.now()
+                return ChronoUnit.DAYS.between(today, today.plus(parsed)).toInt().coerceAtLeast(0)
+            } catch (_: Exception) {
+                // Fall through to regex fallback
+            }
+        }
+        val match = Regex("^P(\\d+)([DWMY])$", RegexOption.IGNORE_CASE).matchEntire(trimmed) ?: return 0
         val amount = match.groupValues[1].toIntOrNull() ?: return 0
         return when (match.groupValues[2].uppercase()) {
             "D" -> amount
@@ -316,7 +507,19 @@ object BillingManager : PurchasesUpdatedListener {
     }
 
     fun launchPurchase(activity: Activity, productId: String) {
-        val productType = if (productId == PRODUCT_LIFETIME) BillingClient.ProductType.INAPP else BillingClient.ProductType.SUBS
+        if (!isBillingReady) {
+            Logger.w(TAG, "launchPurchase called while billing not ready")
+            _purchaseStatusMessage.value = activity.getString(R.string.billing_error_not_ready)
+            reconnectAttempt = 0
+            connectToPlayBilling()
+            return
+        }
+
+        val productType = if (productId == PRODUCT_LIFETIME) {
+            BillingClient.ProductType.INAPP
+        } else {
+            BillingClient.ProductType.SUBS
+        }
         val productList = listOf(
             QueryProductDetailsParams.Product.newBuilder()
                 .setProductId(productId)
@@ -327,12 +530,19 @@ object BillingManager : PurchasesUpdatedListener {
 
         billingClient.queryProductDetailsAsync(params) { result, queryResult ->
             scope.launch {
-                if (result.responseCode == BillingClient.BillingResponseCode.OK && queryResult.productDetailsList.isNotEmpty()) {
+                if (result.responseCode == BillingClient.BillingResponseCode.OK &&
+                    queryResult.productDetailsList.isNotEmpty()
+                ) {
                     val productDetails = queryResult.productDetailsList[0]
+                    cachedProductDetails[productDetails.productId] = productDetails
                     if (productType == BillingClient.ProductType.SUBS) {
                         val offerToken = extractPlanOfferInfo(productDetails)?.offerToken
                             ?: productDetails.subscriptionOfferDetails?.firstOrNull()?.offerToken
-                            ?: ""
+                        if (offerToken.isNullOrEmpty()) {
+                            Logger.e(TAG, "No valid offerToken for $productId")
+                            _purchaseStatusMessage.value = activity.getString(R.string.billing_error_purchase_failed)
+                            return@launch
+                        }
                         launchSubBillingFlow(activity, productDetails, offerToken)
                     } else {
                         val flowParams = BillingFlowParams.newBuilder()
@@ -344,11 +554,14 @@ object BillingManager : PurchasesUpdatedListener {
                                 )
                             )
                             .build()
-                        billingClient.launchBillingFlow(activity, flowParams)
+                        handleLaunchBillingFlowResult(
+                            activity,
+                            billingClient.launchBillingFlow(activity, flowParams)
+                        )
                     }
                 } else {
-                    Log.e(TAG, "launchPurchase failed: responseCode=${result.responseCode}, productList empty=${queryResult.productDetailsList.isEmpty()}")
-                    Toast.makeText(activity, "Unable to start purchase. Please try again.", Toast.LENGTH_SHORT).show()
+                    Logger.e(TAG, "launchPurchase failed: responseCode=${result.responseCode}, productList empty=${queryResult.productDetailsList.isEmpty()}")
+                    _purchaseStatusMessage.value = activity.getString(R.string.billing_error_purchase_failed)
                 }
             }
         }
@@ -365,27 +578,76 @@ object BillingManager : PurchasesUpdatedListener {
                 )
             )
             .build()
-        billingClient.launchBillingFlow(activity, flowParams)
+        handleLaunchBillingFlowResult(activity, billingClient.launchBillingFlow(activity, flowParams))
+    }
+
+    private fun handleLaunchBillingFlowResult(activity: Activity, flowResult: BillingResult) {
+        when (flowResult.responseCode) {
+            BillingClient.BillingResponseCode.OK -> Unit
+            BillingClient.BillingResponseCode.ITEM_ALREADY_OWNED -> {
+                Logger.d(TAG, "launchBillingFlow: ITEM_ALREADY_OWNED")
+                _purchaseStatusMessage.value = activity.getString(R.string.billing_item_already_owned)
+                queryPurchases()
+            }
+            BillingClient.BillingResponseCode.USER_CANCELED -> {
+                Logger.d(TAG, "launchBillingFlow: USER_CANCELED")
+            }
+            else -> {
+                Logger.e(TAG, "launchBillingFlow failed: ${flowResult.responseCode} ${flowResult.debugMessage}")
+                _purchaseStatusMessage.value = activity.getString(R.string.billing_error_purchase_failed)
+            }
+        }
     }
 
     fun restorePurchases() {
-        if (!isBillingReady || _isRestoring.value) return
-        _isRestoring.value = true
+        if (_isRestoring.value) return
+        if (!isBillingReady) {
+            _restoreResult.value = appContext?.getString(R.string.billing_restore_not_connected)
+            reconnectAttempt = 0
+            connectToPlayBilling()
+            return
+        }
 
-        // All state is mutated inside scope.launch (Main) to eliminate
-        // the threading race between the two concurrent async callbacks.
-        var completedQueries = 0
-        var foundPremium = false
+        _isRestoring.value = true
+        restoreTimeoutJob?.cancel()
+        restoreTimeoutJob = scope.launch {
+            delay(RESTORE_TIMEOUT_MS)
+            if (_isRestoring.value) {
+                Logger.w(TAG, "restorePurchases timed out")
+                _isRestoring.value = false
+                _restoreResult.value = appContext?.getString(R.string.billing_restore_timeout)
+            }
+        }
+
+        var subsOk: Boolean? = null
+        var inappsOk: Boolean? = null
+        var subsPurchases: List<Purchase> = emptyList()
+        var inappsPurchases: List<Purchase> = emptyList()
 
         fun onQueryComplete() {
-            completedQueries++
-            if (completedQueries == 2) {
-                _isRestoring.value = false
-                _restoreResult.value = if (foundPremium) {
-                    "✓ Purchase restored successfully!"
-                } else {
-                    "No active purchases found to restore."
-                }
+            val sOk = subsOk ?: return
+            val iOk = inappsOk ?: return
+            if (!_isRestoring.value) return // already timed out
+
+            restoreTimeoutJob?.cancel()
+            _isRestoring.value = false
+
+            if (!sOk || !iOk) {
+                Logger.w(TAG, "restorePurchases failed: subsOk=$sOk, inappsOk=$iOk")
+                _restoreResult.value = appContext?.getString(R.string.billing_restore_error)
+                return
+            }
+
+            val allPurchases = subsPurchases + inappsPurchases
+            processPurchases(allPurchases)
+
+            val hasPurchased = allPurchases.any { it.purchaseState == Purchase.PurchaseState.PURCHASED }
+            val hasPending = allPurchases.any { it.purchaseState == Purchase.PurchaseState.PENDING }
+
+            _restoreResult.value = when {
+                hasPurchased -> appContext?.getString(R.string.billing_restore_success)
+                hasPending -> appContext?.getString(R.string.billing_purchase_pending)
+                else -> appContext?.getString(R.string.billing_restore_none)
             }
         }
 
@@ -393,11 +655,9 @@ object BillingManager : PurchasesUpdatedListener {
             QueryPurchasesParams.newBuilder().setProductType(BillingClient.ProductType.SUBS).build()
         ) { result, purchases ->
             scope.launch {
-                if (result.responseCode == BillingClient.BillingResponseCode.OK &&
-                    purchases.any { it.purchaseState == Purchase.PurchaseState.PURCHASED }) {
-                    processPurchases(purchases)
-                    foundPremium = true
-                }
+                val ok = result.responseCode == BillingClient.BillingResponseCode.OK
+                subsOk = ok
+                if (ok) subsPurchases = purchases
                 onQueryComplete()
             }
         }
@@ -406,22 +666,35 @@ object BillingManager : PurchasesUpdatedListener {
             QueryPurchasesParams.newBuilder().setProductType(BillingClient.ProductType.INAPP).build()
         ) { result, purchases ->
             scope.launch {
-                if (result.responseCode == BillingClient.BillingResponseCode.OK &&
-                    purchases.any { it.purchaseState == Purchase.PurchaseState.PURCHASED }) {
-                    processPurchases(purchases)
-                    foundPremium = true
-                }
+                val ok = result.responseCode == BillingClient.BillingResponseCode.OK
+                inappsOk = ok
+                if (ok) inappsPurchases = purchases
                 onQueryComplete()
             }
         }
     }
 
     private fun logPurchaseEvent(purchases: List<Purchase>) {
+        if (!::firebaseAnalytics.isInitialized) return
         for (purchase in purchases) {
-            val bundle = android.os.Bundle().apply {
+            if (purchase.purchaseState != Purchase.PurchaseState.PURCHASED) continue
+            val productId = purchase.products.firstOrNull()
+            val offer = productId?.let { _planOffers.value[it] }
+            val oneTimeOffer = productId?.let { cachedProductDetails[it]?.oneTimePurchaseOfferDetails }
+            val priceValue = offer?.priceAmountMicros?.let { it / 1_000_000.0 }
+                ?: oneTimeOffer?.priceAmountMicros?.let { it / 1_000_000.0 }
+            val currency = offer?.priceCurrencyCode?.takeIf { it.isNotBlank() }
+                ?: oneTimeOffer?.priceCurrencyCode
+
+            val bundle = Bundle().apply {
                 putString(FirebaseAnalytics.Param.TRANSACTION_ID, purchase.orderId)
                 putString(FirebaseAnalytics.Param.ITEM_ID, purchase.products.joinToString())
-                putString(FirebaseAnalytics.Param.VALUE, "0.0") // Play Billing returns localized price separately
+                if (priceValue != null) {
+                    putDouble(FirebaseAnalytics.Param.VALUE, priceValue)
+                }
+                if (!currency.isNullOrBlank()) {
+                    putString(FirebaseAnalytics.Param.CURRENCY, currency)
+                }
             }
             firebaseAnalytics.logEvent(FirebaseAnalytics.Event.PURCHASE, bundle)
         }

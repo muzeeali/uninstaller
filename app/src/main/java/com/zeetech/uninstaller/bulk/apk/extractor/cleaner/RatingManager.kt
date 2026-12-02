@@ -1,25 +1,31 @@
 package com.zeetech.uninstaller.bulk.apk.extractor.cleaner
 
 import android.app.Activity
+import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
 import android.net.Uri
-// Logging via Logger wrapper to avoid debug output in production
 import com.google.android.play.core.review.ReviewManager
 import com.google.android.play.core.review.ReviewManagerFactory
 
-class RatingManager(private val context: Context) {
+class RatingManager(context: Context) {
 
-    private val TAG = "RatingManager"
-    private val PREFS_NAME = "rating_prefs"
-    private val KEY_HAS_RATED = "has_rated_locally"
-    private val KEY_LAST_ASKED = "last_asked_timestamp"
-    private val KEY_FIRST_LAUNCH = "first_launch_timestamp"
-    private val KEY_LAST_FOREGROUND_PROMPT = "last_foreground_prompt_timestamp"
-    
-    private val prefs: SharedPreferences = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-    private val manager: ReviewManager = ReviewManagerFactory.create(context)
+    companion object {
+        private const val TAG = "RatingManager"
+        private const val PREFS_NAME = "rating_prefs"
+        private const val KEY_HAS_RATED = "has_rated_locally"
+        private const val KEY_LAST_PROMPT = "last_prompt_timestamp"
+        private const val KEY_LAST_ASKED = "last_asked_timestamp"
+        private const val KEY_FIRST_LAUNCH = "first_launch_timestamp"
+        private const val KEY_LAST_FOREGROUND_PROMPT = "last_foreground_prompt_timestamp"
+        private const val INITIAL_DELAY_MS = 3 * 60 * 60 * 1000L
+        private const val PROMPT_COOLDOWN_MS = 12 * 60 * 60 * 1000L
+    }
+
+    private val appContext: Context = context.applicationContext
+    private val prefs: SharedPreferences = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val manager: ReviewManager = ReviewManagerFactory.create(appContext)
 
     /**
      * Initializes the first launch timestamp if it doesn't already exist.
@@ -35,52 +41,37 @@ class RatingManager(private val context: Context) {
         }
     }
 
-    fun canShowActionPrompt(): Boolean {
+    private fun canShowPrompt(): Boolean {
         if (prefs.getBoolean(KEY_HAS_RATED, false)) return false
 
         val now = System.currentTimeMillis()
-        
-        // Initial Delay: 3 Hours
-        val initialDelay = 3 * 60 * 60 * 1000L 
         val firstLaunch = prefs.getLong(KEY_FIRST_LAUNCH, 0L)
-        if (now - firstLaunch < initialDelay) return false
+        if (firstLaunch == 0L || now - firstLaunch < INITIAL_DELAY_MS) return false
 
-        // Action Cooldown: 12 Hours
-        val actionCooldown = 12 * 60 * 60 * 1000L
-        val lastAsked = prefs.getLong(KEY_LAST_ASKED, 0L)
-        
-        return now - lastAsked >= actionCooldown
+        val lastPrompt = maxOf(
+            prefs.getLong(KEY_LAST_PROMPT, 0L),
+            prefs.getLong(KEY_LAST_ASKED, 0L),
+            prefs.getLong(KEY_LAST_FOREGROUND_PROMPT, 0L)
+        )
+        return now - lastPrompt >= PROMPT_COOLDOWN_MS
     }
 
-    fun canShowForegroundPrompt(): Boolean {
-        if (prefs.getBoolean(KEY_HAS_RATED, false)) return false
+    fun canShowActionPrompt(): Boolean = canShowPrompt()
 
-        val now = System.currentTimeMillis()
-
-        // Initial Delay: 3 Hours
-        val initialDelay = 3 * 60 * 60 * 1000L 
-        val firstLaunch = prefs.getLong(KEY_FIRST_LAUNCH, 0L)
-        if (now - firstLaunch < initialDelay) return false
-
-        // Foreground Cooldown: 12 Hours
-        val foregroundCooldown = 12 * 60 * 60 * 1000L 
-        val lastForeground = prefs.getLong(KEY_LAST_FOREGROUND_PROMPT, 0L)
-        
-        return now - lastForeground >= foregroundCooldown
-    }
+    fun canShowForegroundPrompt(): Boolean = canShowPrompt()
 
     /**
-     * Marks the foreground prompt as shown.
+     * Marks the foreground prompt as shown using the unified prompt timestamp.
      */
     fun markForegroundPromptShown() {
-        prefs.edit().putLong(KEY_LAST_FOREGROUND_PROMPT, System.currentTimeMillis()).apply()
+        prefs.edit().putLong(KEY_LAST_PROMPT, System.currentTimeMillis()).apply()
     }
 
     /**
-     * Marks the user as 'Asked' for today.
+     * Marks the action prompt as shown using the unified prompt timestamp.
      */
     fun markAsAsked() {
-        prefs.edit().putLong(KEY_LAST_ASKED, System.currentTimeMillis()).apply()
+        prefs.edit().putLong(KEY_LAST_PROMPT, System.currentTimeMillis()).apply()
     }
 
     /**
@@ -90,62 +81,78 @@ class RatingManager(private val context: Context) {
         prefs.edit().putBoolean(KEY_HAS_RATED, true).apply()
     }
 
-
-
     /**
      * Launches the rating flow.
      * @param forceStore If true, skips the native In-App Review attempt and goes straight to the Play Store.
      *                   Use this for manual clicks in Settings.
      */
     fun launchStore(activity: Activity, forceStore: Boolean = false) {
-        markAsRated() // Once they click 'Rate Now', we stop asking forever locally.
-        
         if (forceStore) {
             Logger.d(TAG, "Manual request - Directing straight to Store.")
-            redirectToStore(activity)
+            if (redirectToStore(activity)) {
+                markAsRated()
+            }
             return
         }
 
-            Logger.d(TAG, "Attempting Native In-App Review Flow...")
+        Logger.d(TAG, "Attempting Native In-App Review Flow...")
         val request = manager.requestReviewFlow()
         request.addOnCompleteListener { task ->
             if (task.isSuccessful) {
-                // We got the ReviewInfo, launch the native flow.
                 val reviewInfo = task.result
                 val flow = manager.launchReviewFlow(activity, reviewInfo)
-                flow.addOnCompleteListener { _ ->
-                    // Flow finished (either rated or dismissed). No action needed.
+                flow.addOnCompleteListener { flowTask ->
+                    if (flowTask.isSuccessful) {
+                        markAsRated()
+                    }
                     Logger.d(TAG, "Native In-App Review Flow completed.")
                 }
             } else {
-                // Native flow failed (e.g. quota reached), fallback to store redirection.
                 Logger.d(TAG, "Native flow unavailable. Falling back to Store redirection.")
-                redirectToStore(activity)
+                if (redirectToStore(activity)) {
+                    markAsRated()
+                }
             }
         }
     }
 
     /**
      * Fallback logic to open the Play Store app or website.
+     * Returns true if a store or browser activity was launched.
      */
-    private fun redirectToStore(activity: Activity) {
-        try {
-            val intent = Intent(Intent.ACTION_VIEW, Uri.parse("market://details?id=${context.packageName}")).apply {
+    private fun redirectToStore(activity: Activity): Boolean {
+        val packageName = appContext.packageName
+        return try {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse("market://details?id=$packageName")).apply {
                 setPackage("com.android.vending")
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             activity.startActivity(intent)
+            true
         } catch (e: Exception) {
             try {
-                val anyStoreIntent = Intent(Intent.ACTION_VIEW, Uri.parse("market://details?id=${context.packageName}")).apply {
+                val anyStoreIntent = Intent(Intent.ACTION_VIEW, Uri.parse("market://details?id=$packageName")).apply {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
                 activity.startActivity(anyStoreIntent)
+                true
             } catch (e2: Exception) {
-                val webIntent = Intent(Intent.ACTION_VIEW, Uri.parse("https://play.google.com/store/apps/details?id=${context.packageName}")).apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                try {
+                    val webIntent = Intent(
+                        Intent.ACTION_VIEW,
+                        Uri.parse("https://play.google.com/store/apps/details?id=$packageName")
+                    ).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    activity.startActivity(webIntent)
+                    true
+                } catch (e3: ActivityNotFoundException) {
+                    Logger.w(TAG, "No Play Store or browser available to open rating URL")
+                    false
+                } catch (e3: Exception) {
+                    Logger.w(TAG, "Failed to open rating URL: ${e3.message}")
+                    false
                 }
-                activity.startActivity(webIntent)
             }
         }
     }

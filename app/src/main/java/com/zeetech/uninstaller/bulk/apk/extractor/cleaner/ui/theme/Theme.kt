@@ -12,22 +12,26 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 
 private val DarkColorScheme = darkColorScheme(
-    primary = EmeraldGreen,
+    primary = EmeraldPrimary,
+    onPrimary = OnEmeraldPrimary,
+    primaryContainer = EmeraldGreen,
+    onPrimaryContainer = OnEmeraldGreen,
     secondary = LogoPurple,
     background = DarkBackground,
     surface = DarkBackground,
-    onPrimary = Color.White,
     onBackground = Color.White,
     onSurface = Color.White,
     error = DestructiveRed
 )
 
 private val LightColorScheme = lightColorScheme(
-    primary = EmeraldGreen,
+    primary = EmeraldPrimary,
+    onPrimary = OnEmeraldPrimary,
+    primaryContainer = EmeraldGreen,
+    onPrimaryContainer = OnEmeraldGreen,
     secondary = LogoPurple,
     background = LightBackground,
     surface = Color.White,
-    onPrimary = Color.White,
     onBackground = Charcoal,
     onSurface = Charcoal,
     error = DestructiveRed

@@ -1,15 +1,24 @@
 package com.zeetech.uninstaller.bulk.apk.extractor.cleaner
 
+import android.Manifest
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Environment
 import android.os.StatFs
 import androidx.core.app.NotificationCompat
-import androidx.work.*
+import androidx.core.content.ContextCompat
+import androidx.work.Constraints
+import androidx.work.ExistingPeriodicWorkPolicy
+import androidx.work.PeriodicWorkRequestBuilder
+import androidx.work.WorkManager
+import androidx.work.Worker
+import androidx.work.WorkerParameters
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 
 class StorageAlertWorker(
@@ -32,19 +41,29 @@ class StorageAlertWorker(
         // Read current storage stats
         val stat = StatFs(Environment.getDataDirectory().path)
         val totalBytes = stat.totalBytes
-        val freeBytes  = stat.availableBytes
-        val usedBytes  = totalBytes - freeBytes
-        val used = usedBytes.toFloat() / totalBytes.toFloat()   // 0.0 – 1.0
+        if (totalBytes <= 0L) return Result.success()
+
+        val freeBytes = stat.availableBytes.coerceIn(0L, totalBytes)
+        val usedBytes = (totalBytes - freeBytes).coerceAtLeast(0L)
+        val usedRatio = (usedBytes.toDouble() / totalBytes.toDouble()).toFloat()
 
         // Read the user's configured threshold (default 90%)
         val threshold = prefs.getFloat("storage_threshold", 0.9f)
 
-        if (used >= threshold) {
-            sendNotification(used, usedBytes, freeBytes)
+        if (usedRatio >= threshold && hasNotificationPermission()) {
+            sendNotification(usedRatio, usedBytes, freeBytes)
             prefs.edit().putLong("last_storage_alert_ms", System.currentTimeMillis()).apply()
         }
 
         return Result.success()
+    }
+
+    private fun hasNotificationPermission(): Boolean {
+        return Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
     }
 
     private fun sendNotification(usedRatio: Float, usedBytes: Long, freeBytes: Long) {
@@ -63,10 +82,10 @@ class StorageAlertWorker(
             nm.createNotificationChannel(channel)
         }
 
-        val usedPct  = (usedRatio * 100).toInt()
-        val freePct  = 100 - usedPct
-        val freeGb   = formatBytes(freeBytes)
-        val usedGb   = formatBytes(usedBytes)
+        val usedPct = (usedRatio * 100f).toInt().coerceIn(0, 100)
+        val freePct = (100 - usedPct).coerceIn(0, 100)
+        val freeGb = formatBytes(freeBytes)
+        val usedGb = formatBytes(usedBytes)
 
         // Tap opens the app
         val tapIntent = Intent(context, MainActivity::class.java).apply {
@@ -99,31 +118,31 @@ class StorageAlertWorker(
         val gb = bytes / (1024.0 * 1024.0 * 1024.0)
         val mb = bytes / (1024.0 * 1024.0)
         return when {
-            gb >= 1.0 -> "%.1f GB".format(gb)
-            mb >= 1.0 -> "%.0f MB".format(mb)
-            else      -> "$bytes B"
+            gb >= 1.0 -> String.format(Locale.getDefault(), "%.1f GB", gb)
+            mb >= 1.0 -> String.format(Locale.getDefault(), "%.0f MB", mb)
+            else -> "$bytes B"
         }
     }
 
     companion object {
-        const val WORK_NAME       = "storage_alert_worker"
+        const val WORK_NAME = "storage_alert_worker"
         const val NOTIFICATION_ID = 1001
 
-        /** Schedule a periodic check every 6 hours. Safe to call multiple times — replaces existing. */
+        /** Schedule a periodic check every 6 hours. Safe to call multiple times — keeps existing schedule. */
         fun schedule(context: Context) {
             val request = PeriodicWorkRequestBuilder<StorageAlertWorker>(6, TimeUnit.HOURS)
                 .setConstraints(Constraints.Builder().build())
                 .build()
-            WorkManager.getInstance(context).enqueueUniquePeriodicWork(
+            WorkManager.getInstance(context.applicationContext).enqueueUniquePeriodicWork(
                 WORK_NAME,
-                ExistingPeriodicWorkPolicy.UPDATE,
+                ExistingPeriodicWorkPolicy.KEEP,
                 request
             )
         }
 
         /** Cancel the periodic check. */
         fun cancel(context: Context) {
-            WorkManager.getInstance(context).cancelUniqueWork(WORK_NAME)
+            WorkManager.getInstance(context.applicationContext).cancelUniqueWork(WORK_NAME)
         }
     }
 }

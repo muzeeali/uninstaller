@@ -8,25 +8,31 @@ import android.app.AppOpsManager.MODE_ALLOWED
 import android.app.AppOpsManager.OPSTR_GET_USAGE_STATS
 import android.app.Application
 import android.app.usage.UsageStatsManager
+import android.content.ActivityNotFoundException
 import android.content.BroadcastReceiver
+import android.content.ContentValues
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ApplicationInfo
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.os.StatFs
+import android.provider.MediaStore
 import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.compose.animation.*
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.gestures.transformable
@@ -76,8 +82,6 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.DialogProperties
 import androidx.core.graphics.drawable.toBitmap
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
-import androidx.work.Configuration
-import androidx.work.WorkManager
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.ViewModelProvider
@@ -92,11 +96,16 @@ import com.zeetech.uninstaller.bulk.apk.extractor.cleaner.ui.theme.LogoPurple
 import com.zeetech.uninstaller.bulk.apk.extractor.cleaner.ui.theme.UninstallerTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -128,42 +137,46 @@ import com.google.android.play.core.install.model.ActivityResult
 
 class MainActivity : ComponentActivity() {
     private lateinit var viewModel: AppViewModel
-    private var pendingHistoryApp: AppInfo? = null
-    private var isAlwaysOnUninstall = false
-    private var pendingLaunchPaywall = false
+    private var isActivityRecreated = false
     private var processLifecycleObserver: DefaultLifecycleObserver? = null
+    private val remoteConfigListener: (com.google.firebase.remoteconfig.FirebaseRemoteConfig) -> Unit = {
+        AdManager.applyRemoteConfig(it)
+    }
     lateinit var updateManager: UpdateManager
     lateinit var ratingManager: RatingManager
     private var showRatingDialog by mutableStateOf(false)
-
+    private var launchUninstallIntent: ((Intent) -> Unit)? = null
 
     private val uninstallLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
-    ) {
-        if (it.resultCode == RESULT_OK || it.resultCode == RESULT_CANCELED) {
-            // Android doesn't return a reliable SUCCESS for uninstalls, 
-            // so we refresh and check if the package is gone.
-            viewModel.refreshList { isGone ->
-                if (isAlwaysOnUninstall) {
-                    AdManager.onUninstallConfirmed(onDismiss = {
-                        showActionRatingPrompt()
+    ) { result ->
+        viewModel.onUninstallResult(
+            resultCode = result.resultCode,
+            onNextApp = { nextApp ->
+                AdManager.suppressNextAppOpenOnResume()
+                val intent = Intent(Intent.ACTION_DELETE).apply {
+                    data = Uri.parse("package:${nextApp.packageName}")
+                }
+                try {
+                    launchUninstallIntent?.invoke(intent)
+                } catch (_: Exception) {
+                    viewModel.onUninstallResult(RESULT_CANCELED, onNextApp = {}, onQueueFinished = { anyRemoved ->
+                        if (anyRemoved) {
+                            AdManager.onUninstallConfirmed(wasRemoved = true, onDismiss = {
+                                showActionRatingPrompt()
+                            })
+                        }
                     })
-                } else {
-                    AdManager.onSingleUninstallFromBar(onDismiss = {
+                }
+            },
+            onQueueFinished = { anyRemoved ->
+                if (anyRemoved) {
+                    AdManager.onUninstallConfirmed(wasRemoved = true, onDismiss = {
                         showActionRatingPrompt()
                     })
                 }
-                
-                if (isGone) {
-                    pendingHistoryApp?.let { app -> viewModel.addToHistory(app) }
-                }
-                
-                pendingHistoryApp = null
-                isAlwaysOnUninstall = false
             }
-        } else {
-            pendingHistoryApp = null
-        }
+        )
     }
 
     internal val updateLauncher = registerForActivityResult(
@@ -184,14 +197,16 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
-        val splashScreen = installSplashScreen()
+        installSplashScreen()
         super.onCreate(savedInstanceState)
-        pendingLaunchPaywall = (savedInstanceState == null)
-        
+        isActivityRecreated = (savedInstanceState != null)
+
+        BillingManager.initialize(applicationContext)
+        RemoteConfigManager.addOnConfigActivatedListener(remoteConfigListener)
         AdManager.initialize(this)
-        BillingManager.initialize(this)
         FeatureFlags.initialize()
         viewModel = ViewModelProvider(this)[AppViewModel::class.java]
+        launchUninstallIntent = { intent -> uninstallLauncher.launch(intent) }
 
         // Initialize Update Manager
         updateManager = UpdateManager(this)
@@ -219,49 +234,60 @@ class MainActivity : ComponentActivity() {
         // App Open Ad & Rating - Foreground Resumption Logic
         val observer = object : DefaultLifecycleObserver {
             override fun onStart(owner: LifecycleOwner) {
-                // Auto-refresh lists and detect uninstalled apps on resume
                 viewModel.refreshHistory()
 
-                // Capture cold-start and fresh-launch flags immediately and flip them
-                val isColdStart = AdManager.appLifecycleFirstStart
-                AdManager.appLifecycleFirstStart = false
-                val shouldShowLaunchPaywall = pendingLaunchPaywall || isColdStart
-                pendingLaunchPaywall = false
-
-                // Register what happens when the app open ad is dismissed.
-                AdManager.onAppOpenAdDismissed = {
-                    if (shouldShowLaunchPaywall) {
-                        lifecycleScope.launch {
-                            delay(150)
-                            viewModel.triggerPaywall()
-                        }
-                    } else {
-                        showForegroundRatingPrompt()
-                    }
+                if (isActivityRecreated) {
+                    isActivityRecreated = false
+                    return
                 }
 
-                lifecycleScope.launch {
-                    if (AdManager.isAdShowing()) return@launch
-
-                    // Wait up to 2 sec for cold-start App Open Ad before falling through to paywall
-                    if (isColdStart && !BillingManager.isPremium.value) {
+                if (!viewModel.hasHandledColdLaunch) {
+                    viewModel.hasHandledColdLaunch = true
+                    AdManager.appLifecycleFirstStart = false
+                    lifecycleScope.launch {
+                        withTimeoutOrNull(4000L) {
+                            BillingManager.hasCompletedInitialQuery.first { it }
+                        }
+                        if (BillingManager.isPremium.value) {
+                            AdManager.clearPendingAppOpen()
+                            return@launch
+                        }
+                        withTimeoutOrNull(5000L) {
+                            AdManager.canRequestAds.first { it }
+                        }
+                        if (!AdManager.canRequestAds.value || AdManager.isAdShowing()) {
+                            AdManager.clearPendingAppOpen()
+                            if (!BillingManager.isPremium.value) {
+                                viewModel.triggerPaywall()
+                            }
+                            return@launch
+                        }
                         var timeout = 0
                         while (!AdManager.isAppOpenReady() && timeout < 20) {
                             delay(100)
                             timeout++
                         }
-                    }
-
-                    AdManager.showAppOpenAdIfAvailable(
-                        onDismiss = {
-                            if (shouldShowLaunchPaywall && !AdManager.appOpenWasActuallyShown) {
-                                lifecycleScope.launch {
-                                    delay(150)
-                                    viewModel.triggerPaywall()
-                                }
+                        if (AdManager.isAppOpenReady()) {
+                            AdManager.showAppOpenAdIfAvailable(
+                                onDismiss = { showForegroundRatingPrompt() }
+                            )
+                        } else {
+                            AdManager.clearPendingAppOpen()
+                            if (!BillingManager.isPremium.value) {
+                                delay(150)
+                                viewModel.triggerPaywall()
                             }
                         }
-                    )
+                    }
+                } else {
+                    lifecycleScope.launch {
+                        if (AdManager.isAdShowing() || BillingManager.isPremium.value || !AdManager.canRequestAds.value) {
+                            return@launch
+                        }
+                        AdManager.showAppOpenAdIfAvailable(
+                            onDismiss = { showForegroundRatingPrompt() }
+                        )
+                    }
                 }
             }
         }
@@ -273,37 +299,45 @@ class MainActivity : ComponentActivity() {
             viewModel.startDeepClean()
         }
 
-        // Initialize WorkManager manually (default disabled in Manifest to prevent crash)
-        try {
-            WorkManager.initialize(
-                this,
-                Configuration.Builder()
-                    // Reduce logging to errors only to avoid debug noise
-                    .setMinimumLoggingLevel(android.util.Log.ERROR)
-                    .build()
-            )
-        } catch (e: Exception) {
-            // Already initialized or initialization failed
-        }
-
         // Schedule background storage alert worker if enabled
         if (viewModel.storageAlertsEnabled.value) {
             StorageAlertWorker.schedule(this)
         }
-        
+
         enableEdgeToEdge()
 
         setContent {
-            var darkTheme by rememberSaveable { mutableStateOf(true) }
-            
+            val darkTheme by viewModel.isDarkTheme.collectAsState()
+            var showStorageDisclosure by rememberSaveable { mutableStateOf(false) }
+
+            LaunchedEffect(darkTheme) {
+                enableEdgeToEdge(
+                    statusBarStyle = if (darkTheme) {
+                        SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+                    } else {
+                        SystemBarStyle.light(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT)
+                    },
+                    navigationBarStyle = if (darkTheme) {
+                        SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+                    } else {
+                        SystemBarStyle.light(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT)
+                    }
+                )
+            }
+
             val storageLauncher = rememberLauncherForActivityResult(
                 ActivityResultContracts.StartActivityForResult()
             ) {
-                // Check if permission was granted
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    if (Environment.isExternalStorageManager()) {
-                        viewModel.startDeepClean()
-                    }
+                if (viewModel.hasAllFilesAccess()) {
+                    viewModel.startDeepClean()
+                }
+            }
+
+            val legacyStorageLauncher = rememberLauncherForActivityResult(
+                ActivityResultContracts.RequestMultiplePermissions()
+            ) {
+                if (viewModel.hasAllFilesAccess()) {
+                    viewModel.startDeepClean()
                 }
             }
 
@@ -314,8 +348,37 @@ class MainActivity : ComponentActivity() {
             LaunchedEffect(Unit) {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     val granted = checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) ==
-                        android.content.pm.PackageManager.PERMISSION_GRANTED
+                        PackageManager.PERMISSION_GRANTED
                     if (!granted) notificationPermLauncher.launch(android.Manifest.permission.POST_NOTIFICATIONS)
+                }
+            }
+
+            fun launchStoragePermissionIntent() {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    AdManager.suppressNextAppOpenOnResume()
+                    try {
+                        val intent = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION).apply {
+                            addCategory("android.intent.category.DEFAULT")
+                            data = Uri.parse(String.format("package:%s", applicationContext.packageName))
+                        }
+                        storageLauncher.launch(intent)
+                    } catch (_: Exception) {
+                        try {
+                            storageLauncher.launch(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
+                        } catch (_: ActivityNotFoundException) {
+                            Toast.makeText(this@MainActivity, "Unable to open storage settings", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                } else {
+                    val perms = if (Build.VERSION.SDK_INT == Build.VERSION_CODES.Q) {
+                        arrayOf(android.Manifest.permission.READ_EXTERNAL_STORAGE)
+                    } else {
+                        arrayOf(
+                            android.Manifest.permission.READ_EXTERNAL_STORAGE,
+                            android.Manifest.permission.WRITE_EXTERNAL_STORAGE
+                        )
+                    }
+                    legacyStorageLauncher.launch(perms)
                 }
             }
 
@@ -328,27 +391,73 @@ class MainActivity : ComponentActivity() {
                         viewModel = viewModel,
                         ratingManager = ratingManager,
                         isDarkTheme = darkTheme,
-                        onThemeToggle = { darkTheme = !darkTheme },
-                        onUninstallRequest = { app, alwaysOn ->
-                            pendingHistoryApp = app
-                            isAlwaysOnUninstall = alwaysOn
-                            val intent = Intent(Intent.ACTION_DELETE).apply {
-                                data = Uri.parse("package:${app.packageName}")
+                        onThemeToggle = { viewModel.toggleDarkTheme() },
+                        onUninstallRequest = { app, _ ->
+                            viewModel.startUninstallQueue(listOf(app)) { firstApp ->
+                                AdManager.suppressNextAppOpenOnResume()
+                                val intent = Intent(Intent.ACTION_DELETE).apply {
+                                    data = Uri.parse("package:${firstApp.packageName}")
+                                }
+                                try {
+                                    uninstallLauncher.launch(intent)
+                                } catch (_: ActivityNotFoundException) {
+                                    viewModel.onUninstallResult(RESULT_CANCELED, onNextApp = {}, onQueueFinished = {})
+                                }
                             }
-                            uninstallLauncher.launch(intent)
+                        },
+                        onBulkUninstallQueue = { apps ->
+                            viewModel.startUninstallQueue(apps) { firstApp ->
+                                AdManager.suppressNextAppOpenOnResume()
+                                val intent = Intent(Intent.ACTION_DELETE).apply {
+                                    data = Uri.parse("package:${firstApp.packageName}")
+                                }
+                                try {
+                                    uninstallLauncher.launch(intent)
+                                } catch (_: ActivityNotFoundException) {
+                                    viewModel.onUninstallResult(RESULT_CANCELED, onNextApp = {}, onQueueFinished = {})
+                                }
+                            }
                         },
                         onRequestStoragePermission = {
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                                try {
-                                    val intent = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION)
-                                    intent.addCategory("android.intent.category.DEFAULT")
-                                    intent.data = Uri.parse(String.format("package:%s", applicationContext.packageName))
-                                    storageLauncher.launch(intent)
-                                } catch (e: Exception) {
-                                    val intent = Intent()
-                                    intent.action = Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION
-                                    storageLauncher.launch(intent)
-                                }
+                            showStorageDisclosure = true
+                        }
+                    )
+                }
+
+                if (showStorageDisclosure) {
+                    AlertDialog(
+                        onDismissRequest = { showStorageDisclosure = false },
+                        containerColor = MaterialTheme.colorScheme.surface,
+                        title = {
+                            Text(
+                                text = stringResource(R.string.disclosure_storage_title),
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        },
+                        text = {
+                            Text(
+                                text = stringResource(R.string.disclosure_storage_message),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        },
+                        confirmButton = {
+                            Button(
+                                onClick = {
+                                    showStorageDisclosure = false
+                                    launchStoragePermissionIntent()
+                                },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = MaterialTheme.colorScheme.primary,
+                                    contentColor = MaterialTheme.colorScheme.onPrimary
+                                )
+                            ) {
+                                Text(stringResource(R.string.disclosure_action_continue), fontWeight = FontWeight.Bold)
+                            }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = { showStorageDisclosure = false }) {
+                                Text(stringResource(R.string.action_cancel), color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
                         }
                     )
@@ -358,7 +467,7 @@ class MainActivity : ComponentActivity() {
                 if (showRatingDialog) {
                     RatingAvailableDialog(
                         onDismiss = { showRatingDialog = false },
-                        onRateNow = { 
+                        onRateNow = {
                             ratingManager.launchStore(this@MainActivity)
                             showRatingDialog = false
                         }
@@ -370,7 +479,14 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
-        AdManager.clearNativeAds()
+        if (!isChangingConfigurations) {
+            AdManager.clearNativeAds()
+        }
+        if (::updateManager.isInitialized) {
+            updateManager.unregisterListener()
+        }
+        RemoteConfigManager.removeOnConfigActivatedListener(remoteConfigListener)
+        launchUninstallIntent = null
         processLifecycleObserver?.let {
             ProcessLifecycleOwner.get().lifecycle.removeObserver(it)
             processLifecycleObserver = null
@@ -412,10 +528,14 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         // Refresh AdManager's weak reference to Activity on every resume
         AdManager.bindActivity(this)
+        BillingManager.queryPurchases()
 
         // Resume any ongoing IMMEDIATE updates (Google Play)
         if (::updateManager.isInitialized) {
-            updateManager.checkOngoingUpdate(updateLauncher)
+            updateManager.checkOngoingUpdate(
+                updateLauncher = updateLauncher,
+                onFlexibleUpdateDownloaded = { viewModel.setFlexibleUpdateReady(true) }
+            )
         }
         // Icons are now preserved on disk and handled by Coil.
     }
@@ -429,7 +549,9 @@ class MainActivity : ComponentActivity() {
 
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
-        // Icons are now stored on disk and managed by Coil, so no RAM clearing needed here.
+        if (level >= TRIM_MEMORY_RUNNING_LOW) {
+            ThumbnailCache.clear()
+        }
     }
 }
 
@@ -437,11 +559,97 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private val _uiState = MutableStateFlow<AppUiState>(AppUiState.Loading)
     val uiState: StateFlow<AppUiState> = _uiState
 
-    val largeScanPromptEvent = kotlinx.coroutines.flow.MutableSharedFlow<Unit>()
+    var hasHandledColdLaunch = false
+    var hasCheckedUpdates = false
+
+    private val _flexibleUpdateReady = MutableStateFlow(false)
+    val flexibleUpdateReady: StateFlow<Boolean> = _flexibleUpdateReady
+    fun setFlexibleUpdateReady(ready: Boolean) { _flexibleUpdateReady.value = ready }
+
+    private val _showLargeScanPrompt = MutableStateFlow(false)
+    val showLargeScanPrompt: StateFlow<Boolean> = _showLargeScanPrompt
     private var scanDeferred: kotlinx.coroutines.CompletableDeferred<Boolean>? = null
 
     fun resumeScan(continueAll: Boolean) {
+        _showLargeScanPrompt.value = false
         scanDeferred?.complete(continueAll)
+        scanDeferred = null
+    }
+
+    private val _selectedPackages = MutableStateFlow<Set<String>>(emptySet())
+    val selectedPackages: StateFlow<Set<String>> = _selectedPackages
+
+    fun togglePackageSelection(packageName: String) {
+        val current = _selectedPackages.value
+        _selectedPackages.value = if (current.contains(packageName)) current - packageName else current + packageName
+    }
+
+    fun selectAllPackages(packageNames: Collection<String>) {
+        _selectedPackages.value = packageNames.toSet()
+    }
+
+    fun clearPackageSelection() {
+        _selectedPackages.value = emptySet()
+    }
+
+    private val uninstallQueue = ArrayDeque<AppInfo>()
+    private var pendingUninstallApp: AppInfo? = null
+    private var anyRemovedInQueue = false
+
+    fun startUninstallQueue(apps: List<AppInfo>, onLaunchFirst: (AppInfo) -> Unit) {
+        if (apps.isEmpty()) return
+        uninstallQueue.clear()
+        uninstallQueue.addAll(apps)
+        anyRemovedInQueue = false
+        val first = uninstallQueue.removeFirst()
+        pendingUninstallApp = first
+        prefs.edit()
+            .putString("pending_uninstall_pkg", first.packageName)
+            .putString("pending_uninstall_name", first.name)
+            .apply()
+        onLaunchFirst(first)
+    }
+
+    fun onUninstallResult(
+        resultCode: Int,
+        onNextApp: (AppInfo) -> Unit,
+        onQueueFinished: (Boolean) -> Unit
+    ) {
+        val currentApp = pendingUninstallApp
+        pendingUninstallApp = null
+        prefs.edit().remove("pending_uninstall_pkg").remove("pending_uninstall_name").apply()
+
+        refreshList { _ ->
+            if (currentApp != null) {
+                val isStillInstalled = try {
+                    getApplication<Application>().packageManager.getApplicationInfo(currentApp.packageName, 0)
+                    true
+                } catch (_: PackageManager.NameNotFoundException) {
+                    false
+                } catch (_: Exception) {
+                    true
+                }
+                if (!isStillInstalled) {
+                    anyRemovedInQueue = true
+                    addToHistory(currentApp)
+                    _selectedPackages.value = _selectedPackages.value - currentApp.packageName
+                }
+            }
+
+            if (uninstallQueue.isNotEmpty()) {
+                val next = uninstallQueue.removeFirst()
+                pendingUninstallApp = next
+                prefs.edit()
+                    .putString("pending_uninstall_pkg", next.packageName)
+                    .putString("pending_uninstall_name", next.name)
+                    .apply()
+                onNextApp(next)
+            } else {
+                val removed = anyRemovedInQueue
+                anyRemovedInQueue = false
+                onQueueFinished(removed)
+            }
+        }
     }
 
     fun toggleCacheItem(file: java.io.File) {
@@ -547,6 +755,16 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private var cachedSuccessState: AppUiState.Success? = null
 
     private val prefs = application.getSharedPreferences("surgical_uninstaller_prefs", Context.MODE_PRIVATE)
+    private val historyLock = Any()
+
+    private val _isDarkTheme = MutableStateFlow(prefs.getBoolean("dark_theme", true))
+    val isDarkTheme: StateFlow<Boolean> = _isDarkTheme
+
+    fun toggleDarkTheme() {
+        val next = !_isDarkTheme.value
+        _isDarkTheme.value = next
+        prefs.edit().putBoolean("dark_theme", next).apply()
+    }
     
     private val _sortBy = MutableStateFlow(prefs.getString("sort_by", "Name") ?: "Name")
     val sortBy: StateFlow<String> = _sortBy
@@ -597,30 +815,66 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             pInfo.longVersionCode.toInt()
         } else {
+            @Suppress("DEPRECATION")
             pInfo.versionCode
         }
-    } catch (e: Exception) { 22 }
+    } catch (e: Exception) { BuildConfig.VERSION_CODE }
 
-    private var discoveredJunk = listOf<File>()
     private var scanJob: Job? = null
+    private var loadAppsJob: Job? = null
+    private val loadAppsMutex = Mutex()
 
     init {
+        reconcilePendingUninstall()
         loadApps()
         loadHistory()
     }
 
+    private fun reconcilePendingUninstall() {
+        val pkg = prefs.getString("pending_uninstall_pkg", null) ?: return
+        val name = prefs.getString("pending_uninstall_name", null) ?: pkg
+        prefs.edit().remove("pending_uninstall_pkg").remove("pending_uninstall_name").apply()
+        val isStillInstalled = try {
+            getApplication<Application>().packageManager.getApplicationInfo(pkg, 0)
+            true
+        } catch (_: PackageManager.NameNotFoundException) {
+            false
+        } catch (_: Exception) {
+            true
+        }
+        if (!isStillInstalled) {
+            addToHistory(
+                AppInfo(
+                    name = name,
+                    packageName = pkg,
+                    version = "",
+                    installedDate = 0L,
+                    size = "0 B",
+                    sizeBytes = 0L,
+                    isSystem = false,
+                    targetSdk = 0,
+                    lastUsed = 0L,
+                    lastUpdated = 0L,
+                    installerStore = null
+                )
+            )
+        }
+    }
+
     private fun loadHistory() {
-        val json = prefs.getString("uninstalled_history", null)
-        if (json != null) {
-            try {
-                val list = mutableListOf<HistoryAppRecord>()
-                val arr = org.json.JSONArray(json)
-                for (i in 0 until arr.length()) {
-                    val o = arr.getJSONObject(i)
-                    list.add(HistoryAppRecord(o.getString("n"), o.getString("p"), o.getLong("t")))
-                }
-                _uninstalledHistory.value = list.sortedByDescending { it.timestamp }
-            } catch (e: Exception) { _uninstalledHistory.value = emptyList() }
+        synchronized(historyLock) {
+            val json = prefs.getString("uninstalled_history", null)
+            if (json != null) {
+                try {
+                    val list = mutableListOf<HistoryAppRecord>()
+                    val arr = org.json.JSONArray(json)
+                    for (i in 0 until arr.length()) {
+                        val o = arr.getJSONObject(i)
+                        list.add(HistoryAppRecord(o.getString("n"), o.getString("p"), o.getLong("t")))
+                    }
+                    _uninstalledHistory.value = list.sortedByDescending { it.timestamp }
+                } catch (e: Exception) { _uninstalledHistory.value = emptyList() }
+            }
         }
     }
 
@@ -634,23 +888,28 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun addToHistory(app: AppInfo) {
-        val newList = _uninstalledHistory.value.toMutableList()
-        // Avoid duplicates
-        newList.removeAll { it.packageName == app.packageName }
-        newList.add(0, HistoryAppRecord(app.name, app.packageName, System.currentTimeMillis()))
-        _uninstalledHistory.value = newList
-        saveHistory(newList)
+        synchronized(historyLock) {
+            val newList = _uninstalledHistory.value.toMutableList()
+            // Avoid duplicates
+            newList.removeAll { it.packageName == app.packageName }
+            newList.add(0, HistoryAppRecord(app.name, app.packageName, System.currentTimeMillis()))
+            _uninstalledHistory.value = newList
+            saveHistory(newList)
+        }
     }
 
     fun clearHistory() {
         val context = getApplication<Application>()
         val iconsDir = File(context.cacheDir, "icons_cache")
-        val toClear = _uninstalledHistory.value
-
-        // Add all cleared packages to the permanent dismissed blocklist
-        val dismissed = loadDismissedPackages().toMutableSet()
-        toClear.forEach { dismissed.add(it.packageName) }
-        saveDismissedPackages(dismissed)
+        val toClear: List<HistoryAppRecord>
+        synchronized(historyLock) {
+            toClear = _uninstalledHistory.value
+            val dismissed = loadDismissedPackages().toMutableSet()
+            toClear.forEach { dismissed.add(it.packageName) }
+            saveDismissedPackages(dismissed)
+            _uninstalledHistory.value = emptyList()
+            prefs.edit().remove("uninstalled_history").apply()
+        }
 
         // Delete icon cache files on IO thread (storage cleanup, non-critical)
         viewModelScope.launch(Dispatchers.IO) {
@@ -661,9 +920,6 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 ?.map { it.nameWithoutExtension }?.toSet() ?: emptySet()
             _cachedIcons.value = remaining
         }
-
-        _uninstalledHistory.value = emptyList()
-        prefs.edit().remove("uninstalled_history").apply()
     }
 
     // -----------------------------------------------------------------------
@@ -732,27 +988,27 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             val orphaned = cachedPackages - installedPackages
             if (orphaned.isEmpty()) return@launch
 
-            // Skip packages already in history OR dismissed by user
-            val alreadyInHistory = _uninstalledHistory.value.map { it.packageName }.toSet()
-            val dismissed = loadDismissedPackages()
-            val toAdd = orphaned - alreadyInHistory - dismissed
-            if (toAdd.isEmpty()) return@launch
-
-            // Look up display names from the saved mapping
             val nameMap = loadAppNameMapping()
 
-            val newEntries = toAdd.map { pkg ->
-                HistoryAppRecord(
-                    name = nameMap[pkg] ?: pkg, // fallback to packageName if name not found
-                    packageName = pkg,
-                    timestamp = System.currentTimeMillis()
-                )
-            }
+            synchronized(historyLock) {
+                val alreadyInHistory = _uninstalledHistory.value.map { it.packageName }.toSet()
+                val dismissed = loadDismissedPackages()
+                val toAdd = orphaned - alreadyInHistory - dismissed
+                if (toAdd.isEmpty()) return@launch
 
-            val merged = (newEntries + _uninstalledHistory.value)
-                .sortedByDescending { it.timestamp }
-            _uninstalledHistory.value = merged
-            saveHistory(merged)
+                val newEntries = toAdd.map { pkg ->
+                    HistoryAppRecord(
+                        name = nameMap[pkg] ?: pkg,
+                        packageName = pkg,
+                        timestamp = System.currentTimeMillis()
+                    )
+                }
+
+                val merged = (newEntries + _uninstalledHistory.value)
+                    .sortedByDescending { it.timestamp }
+                _uninstalledHistory.value = merged
+                saveHistory(merged)
+            }
         }
     }
 
@@ -783,10 +1039,17 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun hasAllFilesAccess(): Boolean {
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            Environment.isExternalStorageManager()
-        } else {
-            true // Prior to R, standard permissions were enough for what we did
+        val ctx = getApplication<Application>()
+        return when {
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.R -> Environment.isExternalStorageManager()
+            Build.VERSION.SDK_INT == Build.VERSION_CODES.Q -> ContextCompat.checkSelfPermission(
+                ctx,
+                android.Manifest.permission.READ_EXTERNAL_STORAGE
+            ) == PackageManager.PERMISSION_GRANTED
+            else -> ContextCompat.checkSelfPermission(
+                ctx,
+                android.Manifest.permission.WRITE_EXTERNAL_STORAGE
+            ) == PackageManager.PERMISSION_GRANTED
         }
     }
 
@@ -802,26 +1065,35 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         })
     }
 
-    private fun getMD5OfFirstMB(file: File): String {
+    private fun getMD5OfFirstMB(file: File): String? {
         return try {
             val digest = java.security.MessageDigest.getInstance("MD5")
             val buffer = ByteArray(1024 * 1024)
-            java.io.FileInputStream(file).use { fis ->
+            FileInputStream(file).use { fis ->
                 val bytesRead = fis.read(buffer)
                 if (bytesRead > 0) {
                     digest.update(buffer, 0, bytesRead)
                 }
             }
-            val messageDigest = digest.digest()
-            val hexString = StringBuilder()
-            for (aMessageDigest in messageDigest) {
-                var h = Integer.toHexString(0xFF and aMessageDigest.toInt())
-                while (h.length < 2) h = "0" + h
-                hexString.append(h)
+            digest.digest().joinToString("") { "%02x".format(it) }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun getFullMD5(file: File): String? {
+        return try {
+            val digest = java.security.MessageDigest.getInstance("MD5")
+            val buffer = ByteArray(8192)
+            FileInputStream(file).use { fis ->
+                var bytesRead: Int
+                while (fis.read(buffer).also { bytesRead = it } != -1) {
+                    if (bytesRead > 0) digest.update(buffer, 0, bytesRead)
+                }
             }
-            hexString.toString()
-        } catch (e: Exception) {
-            file.absolutePath
+            digest.digest().joinToString("") { "%02x".format(it) }
+        } catch (_: Exception) {
+            null
         }
     }
 
@@ -844,22 +1116,22 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             // ── Phase 1: Analyzing root shadow folders (0%→10%) ──────────────────
             _uiState.emit(AppUiState.Scanning(0.02f, app.getString(R.string.state_analyzing_buffers)))
 
-            val junkFiles = mutableListOf<File>()
-            var totalBytes = 0L
-            val pm = getApplication<Application>().packageManager
+            val junkItems = mutableListOf<Pair<File, Long>>()
+            val pm = app.packageManager
             val installedPackageNames = pm.getInstalledApplications(0).map { it.packageName }.toSet()
             val externalRoot = Environment.getExternalStorageDirectory()
 
             val rootDirs = externalRoot.listFiles()?.filter { it.isDirectory } ?: emptyList()
             rootDirs.forEachIndexed { idx, file ->
-                val name = file.name.lowercase()
-                if (name.startsWith("com.") || name.startsWith("org.") || name.startsWith("net.") || name.startsWith(".")) {
-                    if (!installedPackageNames.contains(name) && !listOf(".android", ".thumbnails").contains(name)) {
+                ensureActive()
+                val dirName = file.name
+                val lowerName = dirName.lowercase()
+                if (lowerName.startsWith("com.") || lowerName.startsWith("org.") || lowerName.startsWith("net.")) {
+                    if (!installedPackageNames.contains(dirName)) {
                         val size = calculateFolderSize(file)
-                        if (size > 0) synchronized(junkFiles) { junkFiles.add(file); totalBytes += size }
+                        if (size > 0) junkItems.add(file to size)
                     }
                 }
-                // Progress 2%→10%
                 if (idx % 5 == 0) {
                     val p = 0.02f + (idx.toFloat() / rootDirs.size.coerceAtLeast(1)) * 0.08f
                     _uiState.emit(AppUiState.Scanning(p, app.getString(R.string.state_analyzing_buffers)))
@@ -874,39 +1146,42 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 "MIUI/debug_log", "Download/.tmp"
             )
             globalJunkPaths.forEachIndexed { idx, path ->
+                ensureActive()
                 val target = File(externalRoot, path)
                 if (target.exists()) {
                     val size = calculateFolderSize(target)
-                    if (size > 0) synchronized(junkFiles) { junkFiles.add(target); totalBytes += size }
+                    if (size > 0) junkItems.add(target to size)
                 }
                 val p = 0.10f + (idx.toFloat() / globalJunkPaths.size) * 0.05f
                 _uiState.emit(AppUiState.Scanning(p, app.getString(R.string.state_analyzing_buffers)))
             }
 
-            // ── Phase 3: Android/data and Android/obb scan (15%→35%) ─────────────
-            _uiState.emit(AppUiState.Scanning(0.15f, app.getString(R.string.state_surgical_scan)))
-            val dataRoots = listOf("Android/data", "Android/obb")
-            dataRoots.forEachIndexed { rootIdx, rootPath ->
-                val rootDir = File(externalRoot, rootPath)
-                if (rootDir.exists()) {
-                    val apps = rootDir.listFiles()?.filter { it.isDirectory } ?: emptyList()
-                    val totalApps = apps.size
-                    apps.forEachIndexed { index, appDir ->
-                        if (index % 10 == 0) {
-                            // Phase 3 spans 15%→35%; split across the two data roots
-                            val rootOffset = rootIdx * 0.10f
-                            val p = 0.15f + rootOffset + (index.toFloat() / totalApps.coerceAtLeast(1)) * 0.10f
-                            _uiState.emit(AppUiState.Scanning(p, app.getString(R.string.state_surgical_scan)))
-                        }
-                        if (!installedPackageNames.contains(appDir.name)) {
-                            val size = calculateFolderSize(appDir)
-                            if (size > 0) synchronized(junkFiles) { junkFiles.add(appDir); totalBytes += size }
-                        } else {
-                            listOf("cache", ".cache", "code_cache").forEach { cName ->
-                                val target = File(appDir, cName)
-                                if (target.exists()) {
-                                    val size = calculateFolderSize(target)
-                                    if (size > 0) synchronized(junkFiles) { junkFiles.add(target); totalBytes += size }
+            // ── Phase 3: Legacy Android/data and Android/obb scan (< API 30 only) ─
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+                _uiState.emit(AppUiState.Scanning(0.15f, app.getString(R.string.state_surgical_scan)))
+                val dataRoots = listOf("Android/data", "Android/obb")
+                dataRoots.forEachIndexed { rootIdx, rootPath ->
+                    val rootDir = File(externalRoot, rootPath)
+                    if (rootDir.exists()) {
+                        val apps = rootDir.listFiles()?.filter { it.isDirectory } ?: emptyList()
+                        val totalApps = apps.size
+                        apps.forEachIndexed { index, appDir ->
+                            ensureActive()
+                            if (index % 10 == 0) {
+                                val rootOffset = rootIdx * 0.10f
+                                val p = 0.15f + rootOffset + (index.toFloat() / totalApps.coerceAtLeast(1)) * 0.10f
+                                _uiState.emit(AppUiState.Scanning(p, app.getString(R.string.state_surgical_scan)))
+                            }
+                            if (!installedPackageNames.contains(appDir.name)) {
+                                val size = calculateFolderSize(appDir)
+                                if (size > 0) junkItems.add(appDir to size)
+                            } else {
+                                listOf("cache", ".cache", "code_cache").forEach { cName ->
+                                    val target = File(appDir, cName)
+                                    if (target.exists()) {
+                                        val size = calculateFolderSize(target)
+                                        if (size > 0) junkItems.add(target to size)
+                                    }
                                 }
                             }
                         }
@@ -922,73 +1197,84 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             val promptDeferred = kotlinx.coroutines.CompletableDeferred<Boolean>().also { scanDeferred = it }
             var continueWalk = true
 
-            externalRoot.walkTopDown()
+            val walkSequence = externalRoot.walkTopDown()
                 .onEnter { dir ->
                     val name = dir.name
                     !name.startsWith(".") && !name.equals("Android", ignoreCase = true)
                 }
-                .forEach { file ->
-                    if (!continueWalk) return@forEach
-                    if (file.isFile) {
-                        scannedCount++
-                        // Emit every 200 files; cap walk at 10k without user approval
-                        if (scannedCount % 200 == 0) {
-                            // 35%→58%, capped at 10k files = 100% of this phase
-                            val walkProgress = (scannedCount.toFloat() / 10000f).coerceAtMost(1f)
-                            val p = 0.35f + walkProgress * 0.23f
-                            _uiState.emit(AppUiState.Scanning(p, app.getString(R.string.state_scanning_shredder)))
-                        }
-                        if (scannedCount == 10000) {
-                            viewModelScope.launch(Dispatchers.Main) { largeScanPromptEvent.emit(Unit) }
-                            val continueAll = kotlinx.coroutines.runBlocking { promptDeferred.await() }
-                            if (!continueAll) { continueWalk = false; return@forEach }
-                        }
-                        if (isTargetFileType(file)) allFiles.add(file)
+
+            for (file in walkSequence) {
+                ensureActive()
+                if (!continueWalk) break
+                if (file.isFile) {
+                    scannedCount++
+                    if (scannedCount % 200 == 0) {
+                        val walkProgress = (scannedCount.toFloat() / 10000f).coerceAtMost(1f)
+                        val p = 0.35f + walkProgress * 0.23f
+                        _uiState.emit(AppUiState.Scanning(p, app.getString(R.string.state_scanning_shredder)))
                     }
+                    if (scannedCount == 10000) {
+                        _showLargeScanPrompt.value = true
+                        val continueAll = promptDeferred.await()
+                        if (!continueAll) {
+                            continueWalk = false
+                            break
+                        }
+                    }
+                    if (isTargetFileType(file)) allFiles.add(file)
                 }
+            }
 
             // ── Phase 5: Build large files list (60%→65%) ────────────────────────
+            ensureActive()
             _uiState.emit(AppUiState.Scanning(0.60f, "Indexing large files…"))
             val largeFilesList = allFiles
-                .filter { it.length() >= 10 * 1024 * 1024 }
-                .map { LargeFileItem(file = it, size = it.length(), isSelected = false) }
+                .mapNotNull { f ->
+                    val len = f.length()
+                    if (len >= 10 * 1024 * 1024) {
+                        LargeFileItem(file = f, size = len, lastModified = f.lastModified(), isSelected = false)
+                    } else null
+                }
 
             // ── Phase 6: Duplicate hashing (65%→90%) ─────────────────────────────
+            ensureActive()
             _uiState.emit(AppUiState.Scanning(0.65f, "Finding duplicates…"))
             val duplicateGroupsList = mutableListOf<DuplicateGroup>()
             val sizeGroups = allFiles.groupBy { it.length() }.filter { it.key > 0 && it.value.size > 1 }
             val sizeGroupList = sizeGroups.entries.toList()
             sizeGroupList.forEachIndexed { groupIdx, (fileSize, filesWithSize) ->
-                val md5Groups = filesWithSize.groupBy { getMD5OfFirstMB(it) }
-                md5Groups.forEach { (_, duplicatesList) ->
-                    if (duplicatesList.size > 1) {
-                        val sorted = duplicatesList.sortedBy { it.lastModified() }
-                        val dupFiles = sorted.mapIndexed { index, file ->
-                            DuplicateFile(file = file, size = fileSize, isSelected = (index > 0))
+                ensureActive()
+                val partialGroups = filesWithSize
+                    .mapNotNull { f -> getMD5OfFirstMB(f)?.let { hash -> hash to f } }
+                    .groupBy({ it.first }, { it.second })
+                partialGroups.values.filter { it.size > 1 }.forEach { candidates ->
+                    val fullGroups = candidates
+                        .mapNotNull { f -> getFullMD5(f)?.let { hash -> hash to f } }
+                        .groupBy({ it.first }, { it.second })
+                    fullGroups.values.filter { it.size > 1 }.forEach { duplicatesList ->
+                        val sorted = duplicatesList.map { it to it.lastModified() }.sortedBy { it.second }
+                        val dupFiles = sorted.mapIndexed { index, (file, modTime) ->
+                            DuplicateFile(file = file, size = fileSize, lastModified = modTime, isSelected = (index > 0))
                         }
                         duplicateGroupsList.add(DuplicateGroup(files = dupFiles, fileSize = fileSize))
                     }
                 }
-                // Emit every 20 groups
                 if (groupIdx % 20 == 0) {
                     val p = 0.65f + (groupIdx.toFloat() / sizeGroupList.size.coerceAtLeast(1)) * 0.25f
                     _uiState.emit(AppUiState.Scanning(p, "Finding duplicates…"))
                 }
             }
 
-            // ── Phase 7: Calculate cache folder sizes (90%→99%) ──────────────────
-            _uiState.emit(AppUiState.Scanning(0.90f, "Calculating cache sizes…"))
-            val cacheItemsList = junkFiles.mapIndexed { idx, file ->
-                if (idx % 5 == 0) {
-                    val p = 0.90f + (idx.toFloat() / junkFiles.size.coerceAtLeast(1)) * 0.09f
-                    _uiState.emit(AppUiState.Scanning(p, "Calculating cache sizes…"))
-                }
-                CacheItem(file = file, size = calculateFolderSize(file), isSelected = true)
+            // ── Phase 7: Assemble pre-computed cache items (90%→99%) ──────────────
+            ensureActive()
+            _uiState.emit(AppUiState.Scanning(0.90f, "Finalizing results…"))
+            val cacheItemsList = junkItems.map { (file, size) ->
+                CacheItem(file = file, size = size, isSelected = true)
             }
 
             // ── Phase 8: Done — emit 100% briefly then show results ───────────────
             _uiState.emit(AppUiState.Scanning(1.0f, "Scan complete!"))
-            kotlinx.coroutines.delay(400) // Brief pause so user sees 100%
+            delay(400)
             _uiState.emit(
                 AppUiState.ShredderReady(
                     ShredderResult(
@@ -1006,22 +1292,61 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         if (currentState !is AppUiState.ShredderReady) return
 
         viewModelScope.launch(Dispatchers.IO) {
-            haptics?.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress)
+            withContext(Dispatchers.Main) {
+                haptics?.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress)
+            }
+
+            val isPremium = BillingManager.isPremium.value
+            val allowDups = isPremium || FeatureFlags.shredderDuplicatesFree.value
+            val allowLarge = isPremium || FeatureFlags.shredderLargeFilesFree.value
 
             val result = currentState.result
             ThumbnailCache.clear()
 
             val filesToDelete = mutableListOf<File>()
             result.cacheItems.filter { it.isSelected }.forEach { filesToDelete.add(it.file) }
-            result.duplicateGroups.forEach { group ->
-                group.files.forEach { if (it.isSelected) filesToDelete.add(it.file) }
+            if (allowDups) {
+                result.duplicateGroups.forEach { group ->
+                    group.files.forEach { if (it.isSelected) filesToDelete.add(it.file) }
+                }
             }
-            result.largeFiles.filter { it.isSelected }.forEach { filesToDelete.add(it.file) }
+            if (allowLarge) {
+                result.largeFiles.filter { it.isSelected }.forEach { filesToDelete.add(it.file) }
+            }
+
+            var deletedCount = 0
+            var failedCount = 0
+            var freedBytes = 0L
+            val deletedPaths = mutableListOf<String>()
 
             filesToDelete.forEach { file ->
                 try {
-                    if (file.isDirectory) file.deleteRecursively() else file.delete()
-                } catch (e: Exception) { /* ignore */ }
+                    val itemSize = if (file.isDirectory) calculateFolderSize(file) else file.length()
+                    val deleted = if (file.isDirectory) file.deleteRecursively() else file.delete()
+                    if (deleted) {
+                        deletedCount++
+                        freedBytes += itemSize
+                        deletedPaths.add(file.absolutePath)
+                    } else {
+                        failedCount++
+                    }
+                } catch (_: Exception) {
+                    failedCount++
+                }
+            }
+
+            val ctx = getApplication<Application>()
+            if (deletedPaths.isNotEmpty()) {
+                android.media.MediaScannerConnection.scanFile(ctx, deletedPaths.toTypedArray(), null, null)
+            }
+            if (failedCount > 0) {
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(
+                        ctx,
+                        "Cleaned $deletedCount items (${formatSize(freedBytes)}); $failedCount could not be deleted.",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
             }
             _uiState.emit(AppUiState.CleanFinished)
         }
@@ -1033,249 +1358,315 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             directory.walkTopDown().maxDepth(10).forEach { file ->
                 if (file.isFile) size += file.length()
             }
-        } catch (e: Exception) {}
+        } catch (_: Exception) {}
         return size
     }
 
     fun backToHome() {
+        scanDeferred?.complete(false)
+        scanDeferred = null
+        _showLargeScanPrompt.value = false
+        scanJob?.cancel()
+        scanJob = null
         ThumbnailCache.clear()
         // Always force a fresh reload so storage stats reflect any cleanup that ran.
         loadApps(force = true)
     }
 
+    override fun onCleared() {
+        super.onCleared()
+        scanDeferred?.complete(false)
+        scanDeferred = null
+        scanJob?.cancel()
+        loadAppsJob?.cancel()
+    }
+
     private fun loadApps(force: Boolean = false, onCompletion: ((Boolean) -> Unit)? = null) {
-        _isRefreshing.value = true
-        // Skip reload if we already have cached data (e.g. returning from a popup)
         if (!force && cachedSuccessState != null) {
-            viewModelScope.launch { 
-                _uiState.emit(cachedSuccessState!!) 
+            viewModelScope.launch {
+                _uiState.emit(cachedSuccessState!!)
                 onCompletion?.invoke(false)
                 _isRefreshing.value = false
             }
             return
         }
 
-        viewModelScope.launch(Dispatchers.IO) {
-            // Save current package names BEFORE the refresh so we can detect removals
-            val packagesBefore: Set<String> = if (onCompletion != null) {
-                (cachedSuccessState as? AppUiState.Success)?.apps?.map { it.packageName }?.toSet() ?: emptySet()
-            } else emptySet()
-
-            _uiState.emit(AppUiState.Loading)
-            val context = getApplication<Application>()
-            val pm = context.packageManager
-
-            // OPTIMIZATION: Use getInstalledApplications first (lighter Binder payload)
-            // then process metadata in smaller chunks to avoid inter-process buffer overflow.
-            val apps = try {
-                pm.getInstalledApplications(0)
-            } catch (e: Exception) {
-                emptyList()
-            }
-
-            // Usage stats — 30 days is plenty
-            val usageMap: Map<String, android.app.usage.UsageStats> = try {
-                if (hasUsageAccess()) {
-                    val mgr = context.getSystemService(Application.USAGE_STATS_SERVICE) as UsageStatsManager
-                    val end = System.currentTimeMillis()
-                    mgr.queryAndAggregateUsageStats(end - 30L * 24 * 60 * 60 * 1000, end)
-                } else emptyMap()
-            } catch (e: Exception) { emptyMap() }
-
-            val userPackages = mutableListOf<android.content.pm.PackageInfo>()
-            val systemPackages = mutableListOf<android.content.pm.PackageInfo>()
-
-            // Batch fetch PackageInfo to avoid DeadObjectException / BadParcelableException
-            apps.forEach { appInfo ->
+        loadAppsJob = viewModelScope.launch(Dispatchers.IO) {
+            loadAppsMutex.withLock {
+                _isRefreshing.value = true
                 try {
-                    val pkg = pm.getPackageInfo(appInfo.packageName, 0)
-                    if ((appInfo.flags and ApplicationInfo.FLAG_SYSTEM) != 0) {
-                        systemPackages.add(pkg)
-                    } else {
-                        userPackages.add(pkg)
+                    val packagesBefore: Set<String> = if (onCompletion != null) {
+                        cachedSuccessState?.apps?.map { it.packageName }?.toSet() ?: emptySet()
+                    } else emptySet()
+
+                    if (cachedSuccessState == null) {
+                        _uiState.emit(AppUiState.Loading)
                     }
-                } catch (e: Exception) {
-                    // App might have been uninstalled during scan
-                }
-            }
+                    val context = getApplication<Application>()
+                    val pm = context.packageManager
 
-            // Define mapping logic to not repeat code
-            fun mapToAppInfo(pkgInfo: android.content.pm.PackageInfo): AppInfo? {
-                val appInfo = pkgInfo.applicationInfo ?: return null
-                val pkgName = appInfo.packageName
-                val file = File(appInfo.sourceDir)
-                val sizeBytes = if (file.exists()) file.length() else 0L
+                    val apps = try {
+                        pm.getInstalledApplications(0)
+                    } catch (e: Exception) {
+                        emptyList()
+                    }
 
-                val installerStore: String? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    try {
-                        val src = pm.getInstallSourceInfo(pkgName)
-                        src.initiatingPackageName ?: src.installingPackageName
-                    } catch (e: Exception) { null }
-                } else {
-                    @Suppress("DEPRECATION") pm.getInstallerPackageName(pkgName)
-                }
+                    val usageMap: Map<String, android.app.usage.UsageStats> = try {
+                        if (hasUsageAccess()) {
+                            val mgr = context.getSystemService(Application.USAGE_STATS_SERVICE) as UsageStatsManager
+                            val end = System.currentTimeMillis()
+                            mgr.queryAndAggregateUsageStats(end - 30L * 24 * 60 * 60 * 1000, end)
+                        } else emptyMap()
+                    } catch (e: Exception) { emptyMap() }
 
-                return AppInfo(
-                    name = pm.getApplicationLabel(appInfo).toString(),
-                    packageName = pkgName,
-                    version = pkgInfo.versionName ?: "1.0",
-                    installedDate = pkgInfo.firstInstallTime,
-                    size = formatSize(sizeBytes),
-                    sizeBytes = sizeBytes,
-                    isSystem = (appInfo.flags and ApplicationInfo.FLAG_SYSTEM) != 0,
-                    targetSdk = appInfo.targetSdkVersion,
-                    lastUsed = usageMap[pkgName]?.lastTimeUsed ?: 0L,
-                    lastUpdated = pkgInfo.lastUpdateTime,
-                    installerStore = installerStore,
-                    isSplitApk = !appInfo.splitSourceDirs.isNullOrEmpty()
-                )
-            }
+                    val userPackages = mutableListOf<android.content.pm.PackageInfo>()
+                    val systemPackages = mutableListOf<android.content.pm.PackageInfo>()
 
-            // PRE-CALCULATE STORAGE (fast)
-            val statPath = if (Environment.getExternalStorageState() == Environment.MEDIA_MOUNTED)
-                Environment.getExternalStorageDirectory().path
-            else
-                Environment.getDataDirectory().path
-            val stat = StatFs(statPath)
-            val bs = stat.blockSizeLong
-            val storage = StorageInfo(
-                free = formatSize(stat.availableBlocksLong * bs),
-                total = formatSize(stat.blockCountLong * bs),
-                percentUsed = 1f - (stat.availableBlocksLong.toFloat() / stat.blockCountLong)
-            )
+                    apps.forEach { appInfo ->
+                        try {
+                            val pkg = pm.getPackageInfo(appInfo.packageName, 0)
+                            if ((appInfo.flags and ApplicationInfo.FLAG_SYSTEM) != 0) {
+                                systemPackages.add(pkg)
+                            } else {
+                                userPackages.add(pkg)
+                            }
+                        } catch (_: Exception) {
+                        }
+                    }
 
-            // FAST PASS 1: Construct array of only User Apps (+/- 50 apps on average vs 400). 
-            // Send this to UI immediately. Screen loads in 0.2s.
-            val userAppList = userPackages.mapNotNull { mapToAppInfo(it) }.sortedBy { it.name.lowercase() }
-            if (userAppList.isNotEmpty()) {
-                _uiState.emit(AppUiState.Success(userAppList, storage))
-            }
-
-            // SLOW PASS 2: Background process all massive pre-installed System ROM apps seamlessly.
-            val systemAppList = systemPackages.mapNotNull { mapToAppInfo(it) }.sortedBy { it.name.lowercase() }
-            val fullAppList = (userAppList + systemAppList).sortedBy { it.name.lowercase() }
-
-            val finalSuccessState = if (fullAppList.isEmpty()) null else AppUiState.Success(fullAppList, storage)
-            cachedSuccessState = finalSuccessState
-            _uiState.emit(finalSuccessState ?: AppUiState.Empty)
-
-            if (onCompletion != null) {
-                // A package was truly uninstalled if it was present before but is absent now
-                val packagesAfter = fullAppList.map { it.packageName }.toSet()
-                val somethingWasRemoved = (packagesBefore - packagesAfter).isNotEmpty()
-                withContext(Dispatchers.Main) {
-                    onCompletion.invoke(somethingWasRemoved)
-                }
-            }
-
-            // Save name mapping so external uninstalls can be identified on next open
-            saveAppNameMapping(fullAppList)
-
-            // Load icons lazily in batches — UI is already visible and interactive
-            val iconsDir = File(context.cacheDir, "icons_cache")
-            if (!iconsDir.exists()) iconsDir.mkdirs()
-
-            // Check what's already on disk to avoid re-emitting flow for every file
-            val existingFiles = iconsDir.listFiles()?.map { it.nameWithoutExtension }?.toSet() ?: emptySet()
-            _cachedIcons.value = existingFiles
-
-            viewModelScope.launch(Dispatchers.IO) {
-                val newCachedPackages = _cachedIcons.value.toMutableSet()
-                // Use the userPackages and systemPackages we just filtered
-                val allPkgs = (userPackages + systemPackages)
-                
-                allPkgs.chunked(30).forEach { chunk ->
-                    var changed = false
-                    chunk.forEach { pkgInfo ->
-                        val appInfo = pkgInfo.applicationInfo ?: return@forEach
+                    fun mapToAppInfo(pkgInfo: android.content.pm.PackageInfo): AppInfo? {
+                        val appInfo = pkgInfo.applicationInfo ?: return null
                         val pkgName = appInfo.packageName
-                        val iconFile = File(iconsDir, "$pkgName.png")
-                        
-                        // If file doesn't exist or is older than the app's latest update, save it
-                        if (!iconFile.exists() || iconFile.lastModified() < pkgInfo.lastUpdateTime) {
+                        val file = File(appInfo.sourceDir)
+                        val sizeBytes = if (file.exists()) file.length() else 0L
+
+                        val installerStore: String? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                             try {
-                                val bitmap = pm.getApplicationIcon(appInfo).toBitmap()
-                                FileOutputStream(iconFile).use { out ->
-                                    bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, out)
+                                val src = pm.getInstallSourceInfo(pkgName)
+                                src.initiatingPackageName ?: src.installingPackageName
+                            } catch (e: Exception) { null }
+                        } else {
+                            @Suppress("DEPRECATION") pm.getInstallerPackageName(pkgName)
+                        }
+
+                        return AppInfo(
+                            name = pm.getApplicationLabel(appInfo).toString(),
+                            packageName = pkgName,
+                            version = pkgInfo.versionName ?: "1.0",
+                            installedDate = pkgInfo.firstInstallTime,
+                            size = formatSize(sizeBytes),
+                            sizeBytes = sizeBytes,
+                            isSystem = (appInfo.flags and ApplicationInfo.FLAG_SYSTEM) != 0,
+                            targetSdk = appInfo.targetSdkVersion,
+                            lastUsed = usageMap[pkgName]?.lastTimeUsed ?: 0L,
+                            lastUpdated = pkgInfo.lastUpdateTime,
+                            installerStore = installerStore,
+                            isSplitApk = !appInfo.splitSourceDirs.isNullOrEmpty()
+                        )
+                    }
+
+                    val statPath = if (Environment.getExternalStorageState() == Environment.MEDIA_MOUNTED)
+                        Environment.getExternalStorageDirectory().path
+                    else
+                        Environment.getDataDirectory().path
+                    val stat = StatFs(statPath)
+                    val bs = stat.blockSizeLong
+                    val totalBytes = stat.blockCountLong * bs
+                    val availBytes = stat.availableBlocksLong * bs
+                    val storage = StorageInfo(
+                        free = formatSize(availBytes),
+                        total = formatSize(totalBytes),
+                        percentUsed = if (totalBytes > 0L) {
+                            (1f - (availBytes.toFloat() / totalBytes.toFloat())).coerceIn(0f, 1f)
+                        } else 0f
+                    )
+
+                    val userAppList = userPackages.mapNotNull { mapToAppInfo(it) }.sortedBy { it.name.lowercase() }
+                    if (userAppList.isNotEmpty() && cachedSuccessState == null) {
+                        _uiState.emit(AppUiState.Success(userAppList, storage))
+                    }
+
+                    val systemAppList = systemPackages.mapNotNull { mapToAppInfo(it) }.sortedBy { it.name.lowercase() }
+                    val fullAppList = (userAppList + systemAppList).sortedBy { it.name.lowercase() }
+
+                    val finalSuccessState = if (fullAppList.isEmpty()) null else AppUiState.Success(fullAppList, storage)
+                    cachedSuccessState = finalSuccessState
+                    _uiState.emit(finalSuccessState ?: AppUiState.Empty)
+
+                    val installedSet = fullAppList.filter { !it.isSystem }.map { it.packageName }.toSet()
+                    _selectedPackages.value = _selectedPackages.value.intersect(installedSet)
+
+                    if (onCompletion != null) {
+                        val packagesAfter = fullAppList.map { it.packageName }.toSet()
+                        val somethingWasRemoved = (packagesBefore - packagesAfter).isNotEmpty()
+                        withContext(Dispatchers.Main) {
+                            onCompletion.invoke(somethingWasRemoved)
+                        }
+                    }
+
+                    saveAppNameMapping(fullAppList)
+
+                    val iconsDir = File(context.cacheDir, "icons_cache")
+                    if (!iconsDir.exists()) iconsDir.mkdirs()
+
+                    val existingFiles = iconsDir.listFiles()?.map { it.nameWithoutExtension }?.toSet() ?: emptySet()
+                    _cachedIcons.value = existingFiles
+
+                    viewModelScope.launch(Dispatchers.IO) {
+                        val newCachedPackages = _cachedIcons.value.toMutableSet()
+                        val allPkgs = (userPackages + systemPackages)
+
+                        allPkgs.chunked(30).forEach { chunk ->
+                            var changed = false
+                            chunk.forEach { pkgInfo ->
+                                val appInfo = pkgInfo.applicationInfo ?: return@forEach
+                                val pkgName = appInfo.packageName
+                                val iconFile = File(iconsDir, "$pkgName.png")
+
+                                if (!iconFile.exists() || iconFile.lastModified() < pkgInfo.lastUpdateTime) {
+                                    try {
+                                        val bitmap = pm.getApplicationIcon(appInfo).toBitmap()
+                                        FileOutputStream(iconFile).use { out ->
+                                            bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, out)
+                                        }
+                                        newCachedPackages.add(pkgName)
+                                        changed = true
+                                    } catch (_: Exception) { }
+                                } else if (!newCachedPackages.contains(pkgName)) {
+                                    newCachedPackages.add(pkgName)
+                                    changed = true
                                 }
-                                newCachedPackages.add(pkgName)
-                                changed = true
-                            } catch (e: Exception) { /* skip bad icon */ }
-                        } else if (!newCachedPackages.contains(pkgName)) {
-                            newCachedPackages.add(pkgName)
-                            changed = true
-                        }
-                    }
-                    if (changed) {
-                        _cachedIcons.value = newCachedPackages.toSet()
-                    }
-                }
-            }
-            _isRefreshing.value = false
-        }
-    }
-
-    fun extractApk(app: AppInfo, haptics: androidx.compose.ui.hapticfeedback.HapticFeedback? = null) {
-        viewModelScope.launch(Dispatchers.IO) {
-            try {
-                haptics?.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress)
-                val context = getApplication<Application>()
-                val pm = context.packageManager
-                val packageInfo = pm.getApplicationInfo(app.packageName, 0)
-                val isSplit = packageInfo.splitSourceDirs != null && packageInfo.splitSourceDirs!!.isNotEmpty()
-
-                val destDir = File(_extractionPath.value)
-                if (!destDir.exists()) destDir.mkdirs()
-
-                val extension = if (isSplit) "apks" else "apk"
-                val destFile = File(destDir, "${app.name.replace(" ", "_")}_v${app.version}.$extension")
-
-                if (isSplit) {
-                    java.util.zip.ZipOutputStream(FileOutputStream(destFile)).use { zos ->
-                        val baseFile = File(packageInfo.sourceDir)
-                        baseFile.inputStream().use { input ->
-                            zos.putNextEntry(java.util.zip.ZipEntry("base.apk"))
-                            input.copyTo(zos)
-                            zos.closeEntry()
-                        }
-                        packageInfo.splitSourceDirs?.forEach { splitPath ->
-                            val splitFile = File(splitPath)
-                            splitFile.inputStream().use { input ->
-                                zos.putNextEntry(java.util.zip.ZipEntry(splitFile.name))
-                                input.copyTo(zos)
-                                zos.closeEntry()
+                            }
+                            if (changed) {
+                                _cachedIcons.value = newCachedPackages.toSet()
                             }
                         }
                     }
-                    if (!destFile.exists() || destFile.length() == 0L) {
-                        destFile.delete()
-                        throw Exception("Split APK extraction failed or resulted in an empty file.")
+                } finally {
+                    _isRefreshing.value = false
+                }
+            }
+        }
+    }
+
+    fun extractApk(
+        app: AppInfo,
+        haptics: androidx.compose.ui.hapticfeedback.HapticFeedback? = null,
+        onSuccess: (() -> Unit)? = null
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                withContext(Dispatchers.Main) {
+                    haptics?.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress)
+                }
+                val context = getApplication<Application>()
+                val pm = context.packageManager
+                val packageInfo = pm.getApplicationInfo(app.packageName, 0)
+                val isSplit = !packageInfo.splitSourceDirs.isNullOrEmpty()
+
+                val safeName = app.name.replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank { app.packageName }
+                val safeVersion = app.version.replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank { "1.0" }
+                val extension = if (isSplit) "apks" else "apk"
+                val fileName = "${safeName}_v${safeVersion}.$extension"
+                var displayPath = ""
+
+                val useMediaStore = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                    (Build.VERSION.SDK_INT == Build.VERSION_CODES.Q || !hasAllFilesAccess())
+
+                if (useMediaStore) {
+                    val mimeType = if (isSplit) "application/zip" else "application/vnd.android.package-archive"
+                    val values = ContentValues().apply {
+                        put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                        put(MediaStore.Downloads.MIME_TYPE, mimeType)
+                        put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/Uninstaller_Backups")
+                        put(MediaStore.Downloads.IS_PENDING, 1)
+                    }
+                    val resolver = context.contentResolver
+                    val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                        ?: throw Exception("Unable to create file in Downloads")
+                    try {
+                        resolver.openOutputStream(uri)?.use { out ->
+                            if (isSplit) {
+                                java.util.zip.ZipOutputStream(out).use { zos ->
+                                    File(packageInfo.sourceDir).inputStream().use { input ->
+                                        zos.putNextEntry(java.util.zip.ZipEntry("base.apk"))
+                                        input.copyTo(zos)
+                                        zos.closeEntry()
+                                    }
+                                    packageInfo.splitSourceDirs?.forEach { splitPath ->
+                                        val splitFile = File(splitPath)
+                                        splitFile.inputStream().use { input ->
+                                            zos.putNextEntry(java.util.zip.ZipEntry(splitFile.name))
+                                            input.copyTo(zos)
+                                            zos.closeEntry()
+                                        }
+                                    }
+                                }
+                            } else {
+                                FileInputStream(File(packageInfo.sourceDir)).use { input ->
+                                    input.copyTo(out)
+                                    out.flush()
+                                }
+                            }
+                        } ?: throw Exception("Failed to open output stream")
+                        values.clear()
+                        values.put(MediaStore.Downloads.IS_PENDING, 0)
+                        resolver.update(uri, values, null, null)
+                        displayPath = "Downloads/Uninstaller_Backups/$fileName"
+                    } catch (e: Exception) {
+                        resolver.delete(uri, null, null)
+                        throw e
                     }
                 } else {
-                    // Standard single APK
-                    val srcFile = File(packageInfo.sourceDir)
-                    FileInputStream(srcFile).use { input ->
-                        FileOutputStream(destFile).use { output ->
-                            input.copyTo(output)
-                            output.flush()
+                    val destDir = File(_extractionPath.value)
+                    if (!destDir.exists()) destDir.mkdirs()
+                    val destFile = File(destDir, fileName)
+
+                    if (isSplit) {
+                        java.util.zip.ZipOutputStream(FileOutputStream(destFile)).use { zos ->
+                            val baseFile = File(packageInfo.sourceDir)
+                            baseFile.inputStream().use { input ->
+                                zos.putNextEntry(java.util.zip.ZipEntry("base.apk"))
+                                input.copyTo(zos)
+                                zos.closeEntry()
+                            }
+                            packageInfo.splitSourceDirs?.forEach { splitPath ->
+                                val splitFile = File(splitPath)
+                                splitFile.inputStream().use { input ->
+                                    zos.putNextEntry(java.util.zip.ZipEntry(splitFile.name))
+                                    input.copyTo(zos)
+                                    zos.closeEntry()
+                                }
+                            }
+                        }
+                        if (!destFile.exists() || destFile.length() == 0L) {
+                            destFile.delete()
+                            throw Exception("Split APK extraction failed or resulted in an empty file.")
+                        }
+                    } else {
+                        val srcFile = File(packageInfo.sourceDir)
+                        FileInputStream(srcFile).use { input ->
+                            FileOutputStream(destFile).use { output ->
+                                input.copyTo(output)
+                                output.flush()
+                            }
+                        }
+                        if (destFile.length() != srcFile.length()) {
+                            destFile.delete()
+                            throw Exception("File size mismatch: Extraction incomplete or corrupt.")
                         }
                     }
-                    if (destFile.length() != srcFile.length()) {
-                        destFile.delete()
-                        throw Exception("File size mismatch: Extraction incomplete or corrupt.")
-                    }
+
+                    android.media.MediaScannerConnection.scanFile(
+                        context,
+                        arrayOf(destFile.absolutePath),
+                        null,
+                        null
+                    )
+                    displayPath = destFile.absolutePath
                 }
 
-                // Force Android's Media Scanner to see the new file immediately so it's not marked as corrupt or broken
-                android.media.MediaScannerConnection.scanFile(
-                    context,
-                    arrayOf(destFile.absolutePath),
-                    null,
-                    null
-                )
-
                 withContext(Dispatchers.Main) {
-                    // Fire a notification with the full path
                     val channelId = "apk_extraction"
                     val notificationManager = context.getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
 
@@ -1290,7 +1681,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
                     val canPostNotification = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                         context.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) ==
-                            android.content.pm.PackageManager.PERMISSION_GRANTED
+                            PackageManager.PERMISSION_GRANTED
                     } else true
 
                     if (canPostNotification) {
@@ -1305,9 +1696,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                                 androidx.core.app.NotificationCompat.BigTextStyle()
                                     .bigText(
                                         if (isSplit)
-                                            context.getString(R.string.notif_bundle_big, app.name, destFile.absolutePath)
+                                            context.getString(R.string.notif_bundle_big, app.name, displayPath)
                                         else
-                                            context.getString(R.string.notif_apk_big, app.name, destFile.absolutePath)
+                                            context.getString(R.string.notif_apk_big, app.name, displayPath)
                                     )
                             )
                             .setPriority(androidx.core.app.NotificationCompat.PRIORITY_DEFAULT)
@@ -1315,8 +1706,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
                         notificationManager.notify(app.packageName.hashCode(), notifBuilder.build())
                     } else {
-                        Toast.makeText(context, context.getString(R.string.toast_extracted, destFile.absolutePath), Toast.LENGTH_LONG).show()
+                        Toast.makeText(context, context.getString(R.string.toast_extracted, displayPath), Toast.LENGTH_LONG).show()
                     }
+                    onSuccess?.invoke()
                 }
             } catch (e: Exception) {
                 val appCtx = getApplication<Application>()
@@ -1329,11 +1721,16 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 }
 
 private fun formatSize(bytes: Long): String {
-    if (bytes <= 0) return "0 B"
-    if (bytes < 1024) return "$bytes B"
-    val exp = (Math.log(bytes.toDouble()) / Math.log(1024.0)).toInt()
-    val pre = "KMGTPE"[exp - 1]
-    return String.format("%.1f %sB", bytes / Math.pow(1024.0, exp.toDouble()), pre)
+    if (bytes <= 0L) return "0 B"
+    if (bytes < 1024L) return "$bytes B"
+    val units = arrayOf("B", "KB", "MB", "GB", "TB", "PB", "EB")
+    var value = bytes.toDouble()
+    var unitIndex = 0
+    while (value >= 1024.0 && unitIndex < units.lastIndex) {
+        value /= 1024.0
+        unitIndex++
+    }
+    return String.format(java.util.Locale.US, "%.1f %s", value, units[unitIndex])
 }
 
 sealed class AppUiState {
@@ -1346,9 +1743,9 @@ sealed class AppUiState {
 }
 
 data class CacheItem(val file: java.io.File, val size: Long, val isSelected: Boolean = true)
-data class DuplicateFile(val file: java.io.File, val size: Long = 0L, val isSelected: Boolean = false)
+data class DuplicateFile(val file: java.io.File, val size: Long = 0L, val lastModified: Long = 0L, val isSelected: Boolean = false)
 data class DuplicateGroup(val files: List<DuplicateFile>, val fileSize: Long = 0L)
-data class LargeFileItem(val file: java.io.File, val size: Long = 0L, val isSelected: Boolean = false)
+data class LargeFileItem(val file: java.io.File, val size: Long = 0L, val lastModified: Long = 0L, val isSelected: Boolean = false)
 
 data class ShredderResult(
     val cacheItems: List<CacheItem>,
@@ -1425,7 +1822,7 @@ fun PaywallScreen(
     onPurchaseSuccess: () -> Unit
 ) {
     val context = LocalContext.current
-    val activity = context.findActivity() as? Activity
+    val activity = context.findActivity()
     var selectedPlanId by rememberSaveable { mutableStateOf(BillingManager.PRODUCT_YEARLY) }
     val isPremium by BillingManager.isPremium.collectAsState()
     val prices by BillingManager.productPrices.collectAsState()
@@ -1433,6 +1830,9 @@ fun PaywallScreen(
     val isRestoring by BillingManager.isRestoring.collectAsState()
     val restoreResult by BillingManager.restoreResult.collectAsState()
     val pricesLoaded by BillingManager.pricesLoaded.collectAsState()
+    val priceLoadError by BillingManager.priceLoadError.collectAsState()
+    val isPurchasePending by BillingManager.isPurchasePending.collectAsState()
+    val purchaseStatusMessage by BillingManager.purchaseStatusMessage.collectAsState()
     val snackbarHostState = remember { SnackbarHostState() }
 
     LaunchedEffect(isPremium) {
@@ -1460,11 +1860,17 @@ fun PaywallScreen(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    // Show snackbar feedback for restore result
+    // Show snackbar feedback for restore result & purchase status
     LaunchedEffect(restoreResult) {
         restoreResult?.let { msg ->
             snackbarHostState.showSnackbar(msg)
             BillingManager.clearRestoreResult()
+        }
+    }
+    LaunchedEffect(purchaseStatusMessage) {
+        purchaseStatusMessage?.let { msg ->
+            snackbarHostState.showSnackbar(msg)
+            BillingManager.clearPurchaseStatusMessage()
         }
     }
 
@@ -1599,17 +2005,17 @@ fun PaywallScreen(
 
                             val isLoading = !pricesLoaded
 
-                            val savingsPercent = remember(monthlyOffer, yearlyOffer, monthlyPriceStr, yearlyPriceStr) {
+                            val savingsPercent = remember(monthlyOffer, yearlyOffer) {
                                 val mMicros = monthlyOffer?.priceAmountMicros ?: 0L
                                 val yMicros = yearlyOffer?.priceAmountMicros ?: 0L
-                                if (mMicros > 0L && yMicros > 0L) {
-                                    Math.round((1f - (yMicros / 12f) / mMicros) * 100f).coerceIn(0, 99)
+                                if (
+                                    mMicros > 0L && yMicros > 0L &&
+                                    monthlyOffer?.priceCurrencyCode == yearlyOffer?.priceCurrencyCode
+                                ) {
+                                    val monthlyEquivalent = yMicros.toDouble() / 12.0
+                                    Math.round((1.0 - monthlyEquivalent / mMicros.toDouble()) * 100.0).toInt().coerceIn(0, 99)
                                 } else {
-                                    val mPriceNum = monthlyPriceStr?.replace(Regex("[^0-9,.]"), "")?.replace(",", ".")?.toFloatOrNull()
-                                    val yPriceNum = yearlyPriceStr?.replace(Regex("[^0-9,.]"), "")?.replace(",", ".")?.toFloatOrNull()
-                                    if (mPriceNum != null && yPriceNum != null && mPriceNum > 0f) {
-                                        Math.round((1f - (yPriceNum / 12f) / mPriceNum) * 100f).coerceIn(0, 99)
-                                    } else 0
+                                    0
                                 }
                             }
 
@@ -1620,22 +2026,62 @@ fun PaywallScreen(
                             }
 
                             val monthlySubtitle = if (monthlyOffer?.hasFreeTrial == true && monthlyPriceStr != null) {
-                                stringResource(R.string.paywall_monthly_trial_subtitle, monthlyOffer.freeTrialDays, monthlyPriceStr)
+                                if (monthlyOffer.freeTrialDays > 0) {
+                                    stringResource(R.string.paywall_monthly_trial_subtitle, monthlyOffer.freeTrialDays, monthlyPriceStr)
+                                } else {
+                                    stringResource(R.string.paywall_trial_then_monthly, monthlyPriceStr)
+                                }
                             } else {
                                 stringResource(R.string.paywall_monthly_subtitle)
                             }
 
                             val yearlySubtitle = if (yearlyOffer?.hasFreeTrial == true && yearlyPriceStr != null) {
-                                stringResource(R.string.paywall_yearly_trial_subtitle, yearlyOffer.freeTrialDays, yearlyPriceStr)
+                                if (yearlyOffer.freeTrialDays > 0) {
+                                    stringResource(R.string.paywall_yearly_trial_subtitle, yearlyOffer.freeTrialDays, yearlyPriceStr)
+                                } else {
+                                    stringResource(R.string.paywall_trial_then_yearly, yearlyPriceStr)
+                                }
                             } else {
                                 stringResource(R.string.paywall_yearly_subtitle)
+                            }
+
+                            val yearlyDisplayPrice = yearlyPriceStr?.let { stringResource(R.string.paywall_price_per_year, it) } ?: "—"
+                            val monthlyDisplayPrice = monthlyPriceStr?.let { stringResource(R.string.paywall_price_per_month, it) } ?: "—"
+
+                            if (priceLoadError && yearlyPriceStr == null && monthlyPriceStr == null) {
+                                Surface(
+                                    modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp),
+                                    color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.25f),
+                                    shape = RoundedCornerShape(12.dp),
+                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.4f))
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Text(
+                                            text = stringResource(R.string.paywall_price_unavailable),
+                                            fontSize = 12.sp,
+                                            color = onSurfaceColor,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        TextButton(onClick = { BillingManager.retryFetchProductDetails() }) {
+                                            Text(
+                                                text = stringResource(R.string.paywall_retry_prices),
+                                                fontWeight = FontWeight.Bold,
+                                                color = EmeraldGreen
+                                            )
+                                        }
+                                    }
+                                }
                             }
 
                             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                                 PaywallPlanCard(
                                     name = yearlyTitle,
                                     subtitle = yearlySubtitle,
-                                    price = yearlyPriceStr ?: "—",
+                                    price = yearlyDisplayPrice,
                                     popularBadge = stringResource(R.string.paywall_badge_popular),
                                     selected = selectedPlanId == BillingManager.PRODUCT_YEARLY,
                                     isLoading = isLoading,
@@ -1644,7 +2090,7 @@ fun PaywallScreen(
                                 PaywallPlanCard(
                                     name = stringResource(R.string.paywall_plan_monthly),
                                     subtitle = monthlySubtitle,
-                                    price = monthlyPriceStr ?: "—",
+                                    price = monthlyDisplayPrice,
                                     selected = selectedPlanId == BillingManager.PRODUCT_MONTHLY,
                                     isLoading = isLoading,
                                     onClick = { selectedPlanId = BillingManager.PRODUCT_MONTHLY }
@@ -1661,7 +2107,7 @@ fun PaywallScreen(
                         val yearlyPriceBottom = yearlyOfferBottom?.formattedPrice ?: prices[BillingManager.PRODUCT_YEARLY]
                         val selectedOffer = planOffers[selectedPlanId]
                         val selectedPriceStr = if (selectedPlanId == BillingManager.PRODUCT_MONTHLY) monthlyPriceBottom else yearlyPriceBottom
-                        val isSubscribeEnabled = pricesLoaded && selectedPriceStr != null
+                        val isSubscribeEnabled = pricesLoaded && selectedPriceStr != null && !isPurchasePending
 
                         val ctaLabel = when {
                             selectedOffer?.hasFreeTrial == true && selectedOffer.freeTrialDays > 0 ->
@@ -1681,36 +2127,54 @@ fun PaywallScreen(
                                 .fillMaxWidth()
                                 .height(56.dp),
                             colors = ButtonDefaults.buttonColors(
-                                containerColor = EmeraldGreen,
-                                disabledContainerColor = EmeraldGreen.copy(alpha = 0.5f)
+                                containerColor = MaterialTheme.colorScheme.primary,
+                                contentColor = MaterialTheme.colorScheme.onPrimary,
+                                disabledContainerColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.5f),
+                                disabledContentColor = MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.7f)
                             ),
                             shape = RoundedCornerShape(16.dp)
                         ) {
-                            Icon(
-                                imageVector = Icons.Default.Star,
-                                contentDescription = null,
-                                tint = PremiumGold,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = ctaLabel,
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 17.sp,
-                                color = Color.White
-                            )
+                            if (isPurchasePending) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(20.dp),
+                                    color = MaterialTheme.colorScheme.onPrimary,
+                                    strokeWidth = 2.dp
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = stringResource(R.string.billing_purchase_pending),
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 14.sp
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Default.Star,
+                                    contentDescription = null,
+                                    tint = PremiumGold,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = ctaLabel,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 17.sp
+                                )
+                            }
                         }
 
                         Spacer(modifier = Modifier.height(10.dp))
 
                         Text(
-                            text = stringResource(R.string.paywall_guarantee),
+                            text = stringResource(R.string.paywall_auto_renew_disclosure),
                             fontSize = 11.sp,
-                            color = onSurfaceVariantColor.copy(alpha = 0.75f),
+                            color = onSurfaceVariantColor.copy(alpha = 0.8f),
                             textAlign = TextAlign.Center
                         )
 
                         Spacer(modifier = Modifier.height(8.dp))
+
+                        val privacyPolicyUrl = stringResource(R.string.privacy_policy_url)
+                        val termsOfServiceUrl = stringResource(R.string.terms_of_service_url)
 
                         Row(
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -1723,7 +2187,7 @@ fun PaywallScreen(
                                     strokeWidth = 2.dp
                                 )
                                 Text(
-                                    text = "Restoring...",
+                                    text = stringResource(R.string.paywall_action_restore),
                                     fontSize = 12.sp,
                                     fontWeight = FontWeight.Medium,
                                     color = EmeraldGreen
@@ -1745,8 +2209,10 @@ fun PaywallScreen(
                                 color = onSurfaceVariantColor.copy(alpha = 0.8f),
                                 modifier = Modifier.clickable {
                                     try {
-                                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://zeetechsolutionspvt.blogspot.com/2026/02/uninstaller.html")))
-                                    } catch (_: Exception) {}
+                                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(privacyPolicyUrl)))
+                                    } catch (_: ActivityNotFoundException) {
+                                        Toast.makeText(context, "No browser available", Toast.LENGTH_SHORT).show()
+                                    }
                                 }
                             )
                             Text("•", fontSize = 11.sp, color = onSurfaceVariantColor.copy(alpha = 0.4f))
@@ -1757,8 +2223,10 @@ fun PaywallScreen(
                                 color = onSurfaceVariantColor.copy(alpha = 0.8f),
                                 modifier = Modifier.clickable {
                                     try {
-                                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://zeetechsolutionspvt.blogspot.com/2026/02/uninstaller.html")))
-                                    } catch (_: Exception) {}
+                                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(termsOfServiceUrl)))
+                                    } catch (_: ActivityNotFoundException) {
+                                        Toast.makeText(context, "No browser available", Toast.LENGTH_SHORT).show()
+                                    }
                                 }
                             )
                         }
@@ -1832,7 +2300,7 @@ fun PaywallPlanCard(
             // Flush top-right corner MOST POPULAR badge
             if (popularBadge != null && !isLoading) {
                 Surface(
-                    color = EmeraldGreen,
+                    color = MaterialTheme.colorScheme.primary,
                     shape = RoundedCornerShape(bottomStart = 10.dp),
                     modifier = Modifier.align(Alignment.TopEnd)
                 ) {
@@ -1840,7 +2308,7 @@ fun PaywallPlanCard(
                         text = popularBadge,
                         fontSize = 10.sp,
                         fontWeight = FontWeight.Black,
-                        color = Color.White,
+                        color = MaterialTheme.colorScheme.onPrimary,
                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
                         maxLines = 1,
                         softWrap = false
@@ -1985,21 +2453,22 @@ fun UnlockHistoryDialog(
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(50.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = EmeraldGreen),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.primary,
+                        contentColor = MaterialTheme.colorScheme.onPrimary
+                    ),
                     shape = RoundedCornerShape(14.dp)
                 ) {
                     Icon(
                         imageVector = Icons.Default.PlayArrow,
                         contentDescription = null,
-                        tint = Color.White,
                         modifier = Modifier.size(20.dp)
                     )
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(
                         text = stringResource(R.string.action_watch_ad_24h),
                         fontWeight = FontWeight.Bold,
-                        fontSize = 14.sp,
-                        color = Color.White
+                        fontSize = 14.sp
                     )
                 }
 
@@ -2050,15 +2519,17 @@ fun UninstallerApp(
     isDarkTheme: Boolean,
     onThemeToggle: () -> Unit,
     onUninstallRequest: (AppInfo, Boolean) -> Unit,
+    onBulkUninstallQueue: (List<AppInfo>) -> Unit,
     onRequestStoragePermission: () -> Unit
 ) {
     var currentScreen by rememberSaveable { mutableStateOf("home") }
-    var prevScreen by rememberSaveable { mutableStateOf("home") }
     var showPaywall by rememberSaveable { mutableStateOf(false) }
     var paywallSource by rememberSaveable { mutableStateOf("") } // "launch", "history", "settings", "shredder"
     var showHistoryUnlockDialog by remember { mutableStateOf(false) }
     val isPremium by BillingManager.isPremium.collectAsState()
     val currentUiState by viewModel.uiState.collectAsState()
+    val showLargeScanPrompt by viewModel.showLargeScanPrompt.collectAsState()
+    val isUpdateReady by viewModel.flexibleUpdateReady.collectAsState()
     val context = LocalContext.current
     val activity = remember(context) { context.findActivity() as? MainActivity }
     val haptics = androidx.compose.ui.platform.LocalHapticFeedback.current
@@ -2070,7 +2541,7 @@ fun UninstallerApp(
         return System.currentTimeMillis() < unlockUntil
     }
 
-    // ── Launch Paywall Logic (appears on every app open when not Pro) ────────
+    // ── Launch Paywall Logic ─────────────────────────────────────────────────
     val triggerSignal by viewModel.triggerPaywallSignal.collectAsState()
 
     LaunchedEffect(triggerSignal, isPremium) {
@@ -2083,44 +2554,28 @@ fun UninstallerApp(
         }
     }
 
-    var showLargeScanPrompt by remember { mutableStateOf(false) }
+    // ── Update System States ────────────────────────────────────────────────
+    var showUpdateDialog by rememberSaveable { mutableStateOf(false) }
+    var updateUrl by rememberSaveable { mutableStateOf("") }
+    var isMandatoryUpdate by rememberSaveable { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
-        viewModel.largeScanPromptEvent.collect {
-            showLargeScanPrompt = true
+        if (!viewModel.hasCheckedUpdates) {
+            viewModel.hasCheckedUpdates = true
+            val act = context.findActivity() as? MainActivity ?: return@LaunchedEffect
+            act.updateManager.checkForUpdates(
+                updateLauncher = act.updateLauncher,
+                onFlexibleUpdateDownloaded = { viewModel.setFlexibleUpdateReady(true) },
+                onManualUpdateAvailable = { url, isMandatory ->
+                    updateUrl = url
+                    isMandatoryUpdate = isMandatory
+                    showUpdateDialog = true
+                }
+            )
         }
     }
 
-    // ── Update System States ────────────────────────────────────────────────
-    var showUpdateDialog by remember { mutableStateOf(false) }
-    var updateUrl by remember { mutableStateOf("") }
-    var isUpdateReady by remember { mutableStateOf(false) }
-    var isMandatoryUpdate by remember { mutableStateOf(false) }
-
-    LaunchedEffect(Unit) {
-        val act = context as? MainActivity ?: return@LaunchedEffect
-        act.updateManager.checkForUpdates(
-            updateLauncher = act.updateLauncher,
-            onFlexibleUpdateDownloaded = { isUpdateReady = true },
-            onManualUpdateAvailable = { url, isMandatory ->
-                updateUrl = url
-                isMandatoryUpdate = isMandatory
-                showUpdateDialog = true
-            }
-        )
-
-    }
-
-    // ── Ad triggers on screen transitions ───────────────────────────────────
-
-
-
-
-    // ── Update Available Dialog (Fallback Path) ──────────────────────────────
-
-
     val navigateHome = {
-        if (currentScreen == "settings") AdManager.onNavigatedHomeFromSettings()
         currentScreen = "home"
     }
 
@@ -2181,12 +2636,17 @@ fun UninstallerApp(
                     },
                     onShareApp = if (currentScreen == "settings") {
                         {
+                            AdManager.suppressNextAppOpenOnResume()
                             val shareIntent = Intent(Intent.ACTION_SEND).apply {
                                 type = "text/plain"
                                 val contextPackage = context.packageName
                                 putExtra(Intent.EXTRA_TEXT, context.getString(R.string.share_app_text, contextPackage))
                             }
-                            context.startActivity(Intent.createChooser(shareIntent, context.getString(R.string.item_share)))
+                            try {
+                                context.startActivity(Intent.createChooser(shareIntent, context.getString(R.string.item_share)))
+                            } catch (_: ActivityNotFoundException) {
+                                Toast.makeText(context, "No app available to share", Toast.LENGTH_SHORT).show()
+                            }
                         }
                     } else null,
                     onSettingsNav = if (currentScreen == "history") { { currentScreen = "settings" } } else null,
@@ -2220,12 +2680,12 @@ fun UninstallerApp(
                     }
                 )
                 is AppUiState.CleanFinished -> {
-                    val activity = context.findActivity() as? MainActivity
+                    val act = context.findActivity() as? MainActivity
                     // Navigate home immediately, then show the ad after the DONE tap.
                     CleanFinishedScreen {
                         viewModel.backToHome()
-                        AdManager.onCleanFinishedDone(onDismiss = {
-                            activity?.showActionRatingPrompt()
+                        AdManager.onCleanCompleted(onDismiss = {
+                            act?.showActionRatingPrompt()
                         })
                     }
                 }
@@ -2235,6 +2695,7 @@ fun UninstallerApp(
                     val storageThreshold by viewModel.storageThreshold.collectAsState()
                     val cachedIcons by viewModel.cachedIcons.collectAsState()
                     val isRefreshing by viewModel.isRefreshing.collectAsState()
+                    val selectedPackages by viewModel.selectedPackages.collectAsState()
 
                     if (currentScreen == "home") {
                         HomeScreen(
@@ -2245,52 +2706,40 @@ fun UninstallerApp(
                             sortBy = sortBy,
                             isAscending = isAscending,
                             storageThreshold = storageThreshold,
+                            selectedPackages = selectedPackages,
+                            onTogglePackage = { viewModel.togglePackageSelection(it) },
+                            onSelectAllPackages = { viewModel.selectAllPackages(it) },
+                            onClearSelection = { viewModel.clearPackageSelection() },
                             onSortChange = { s, a -> viewModel.updateSortPreference(s, a) },
                             onUninstallRequest = onUninstallRequest,
                             onDeepCleanStart = {
-                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                                    if (Environment.isExternalStorageManager()) {
-                                        viewModel.startDeepClean()
-                                    } else {
-                                        onRequestStoragePermission()
-                                    }
-                                } else {
+                                if (viewModel.hasAllFilesAccess()) {
                                     viewModel.startDeepClean()
+                                } else {
+                                    onRequestStoragePermission()
                                 }
                             },
-                            onExtract = { 
-                                viewModel.extractApk(it, haptics)
-                                AdManager.onExtractApkSuccess(onDismiss = {
-                                    activity?.showActionRatingPrompt()
-                                })
+                            onExtract = { appInfo ->
+                                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q && !viewModel.hasAllFilesAccess()) {
+                                    onRequestStoragePermission()
+                                } else {
+                                    viewModel.extractApk(appInfo, haptics) {
+                                        AdManager.onExtractApkCompleted(onDismiss = {
+                                            activity?.showActionRatingPrompt()
+                                        })
+                                    }
+                                }
                             },
-                            onRefreshButton = { 
+                            onRefreshButton = {
                                 viewModel.refreshList()
-                                AdManager.onHomeRefreshTapped()
                             },
                             onSwipeRefresh = {
                                 viewModel.refreshList()
-                                AdManager.onSwipeToRefresh()
                             },
-                            onBulkUninstall = { apps, doUninstall ->
-                                if (!isPremium && AdManager.isRewardedReady()) {
-                                    AdManager.showRewarded(
-                                        onRewardEarned = {
-                                            doUninstall()
-                                            activity?.showActionRatingPrompt()
-                                        },
-                                        onDismiss = {}
-                                    )
-                                } else {
-                                    doUninstall()
-                                    activity?.showActionRatingPrompt()
-                                }
+                            onBulkUninstall = { apps ->
+                                onBulkUninstallQueue(apps)
                             },
                             isBulkAdUnlocked = AdManager.rewardedUnlockActive,
-                            onTabClicked = { AdManager.onTabSwitchedByClick() },
-                            onTabSwiped = { AdManager.onTabSwitchedBySwipe() },
-                            onSelectAll = { AdManager.onSelectAll() },
-                            onSelectionChanged = { count -> AdManager.onSelectionChanged(count) },
                             isPremium = isPremium
                         )
                     } else if (currentScreen == "history") {
@@ -2319,11 +2768,11 @@ fun UninstallerApp(
         // ── Overlay Dialogs ───────────────────────────────────────────────────
         if (showUpdateDialog) {
             androidx.compose.material3.AlertDialog(
-                onDismissRequest = { showUpdateDialog = false },
+                onDismissRequest = { if (!isMandatoryUpdate) showUpdateDialog = false },
                 containerColor = MaterialTheme.colorScheme.surface,
                 icon = {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        coil.compose.AsyncImage(
+                        AsyncImage(
                             model = R.mipmap.ic_launcher_foreground,
                             contentDescription = null,
                             modifier = Modifier.size(64.dp).clip(RoundedCornerShape(12.dp))
@@ -2342,9 +2791,9 @@ fun UninstallerApp(
                 },
                 text = {
                     Text(
-                        if (isMandatoryUpdate) 
+                        if (isMandatoryUpdate)
                             "This version has critical improvements. You must update to the latest version to continue using the app."
-                        else 
+                        else
                             "A new version of Fix Pro is ready. Update now to get the latest features and security improvements.",
                         textAlign = TextAlign.Center,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -2353,30 +2802,35 @@ fun UninstallerApp(
                 confirmButton = {
                     Button(
                         onClick = {
-                            val activity = context as? MainActivity
-                            activity?.updateManager?.launchUpdateUrl(activity, updateUrl)
-                            showUpdateDialog = false
+                            val act = context.findActivity() as? MainActivity
+                            act?.updateManager?.launchUpdateUrl(act, updateUrl)
+                            if (!isMandatoryUpdate) showUpdateDialog = false
                         },
-                        colors = ButtonDefaults.buttonColors(containerColor = EmeraldGreen),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = MaterialTheme.colorScheme.primary,
+                            contentColor = MaterialTheme.colorScheme.onPrimary
+                        ),
                         shape = RoundedCornerShape(12.dp),
                         modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp)
                     ) {
                         Text("UPDATE NOW", fontWeight = FontWeight.Black)
                     }
                 },
-                dismissButton = {
-                    TextButton(
-                        onClick = { showUpdateDialog = false },
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text(if (isMandatoryUpdate) "REMIND ME LATER" else "LATER", color = Color.Gray, fontWeight = FontWeight.Bold)
+                dismissButton = if (!isMandatoryUpdate) {
+                    {
+                        TextButton(
+                            onClick = { showUpdateDialog = false },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("LATER", color = MaterialTheme.colorScheme.onSurfaceVariant, fontWeight = FontWeight.Bold)
+                        }
                     }
-                },
+                } else null,
                 shape = RoundedCornerShape(28.dp),
                 properties = DialogProperties(
                     usePlatformDefaultWidth = false,
-                    dismissOnBackPress = true,
-                    dismissOnClickOutside = true
+                    dismissOnBackPress = !isMandatoryUpdate,
+                    dismissOnClickOutside = !isMandatoryUpdate
                 ),
                 modifier = Modifier.padding(24.dp)
             )
@@ -2387,21 +2841,24 @@ fun UninstallerApp(
                 onDismiss = { showHistoryUnlockDialog = false },
                 onWatchAd = {
                     showHistoryUnlockDialog = false
-                    var rewarded = false
-                    AdManager.showRewarded(
-                        onRewardEarned = {
-                            rewarded = true
-                            val prefs = context.getSharedPreferences("surgical_uninstaller_prefs", Context.MODE_PRIVATE)
-                            val unlockUntil = System.currentTimeMillis() + 24L * 60L * 60L * 1000L
-                            prefs.edit().putLong("history_ad_unlock_until", unlockUntil).apply()
-                            currentScreen = "history"
-                        },
-                        onDismiss = {
-                            if (!rewarded) {
-                                Toast.makeText(context, "Loading ad, please try again.", Toast.LENGTH_SHORT).show()
+                    val act = context.findActivity()
+                    if (act != null) {
+                        AdManager.showRewarded(
+                            activity = act,
+                            onRewardEarned = {
+                                val prefs = context.getSharedPreferences("surgical_uninstaller_prefs", Context.MODE_PRIVATE)
+                                val unlockUntil = System.currentTimeMillis() + 24L * 60L * 60L * 1000L
+                                prefs.edit().putLong("history_ad_unlock_until", unlockUntil).apply()
+                                currentScreen = "history"
+                            },
+                            onAdClosedWithoutReward = {
+                                Toast.makeText(context, "Watch the full ad to unlock History.", Toast.LENGTH_SHORT).show()
+                            },
+                            onAdUnavailable = {
+                                Toast.makeText(context, "Ad not ready yet. Please try again in a moment.", Toast.LENGTH_SHORT).show()
                             }
-                        }
-                    )
+                        )
+                    }
                 },
                 onGoPro = {
                     showHistoryUnlockDialog = false
@@ -2423,45 +2880,37 @@ fun UninstallerApp(
         }
         if (showLargeScanPrompt) {
             AlertDialog(
-                onDismissRequest = {
-                    showLargeScanPrompt = false
-                    viewModel.resumeScan(false)
-                },
+                onDismissRequest = { viewModel.resumeScan(false) },
                 title = {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Icon(Icons.Default.Info, contentDescription = "Scan Warning", tint = EmeraldGreen)
                         Spacer(modifier = Modifier.width(8.dp))
-                        Text("Large Library Scan", color = Color.White, fontWeight = FontWeight.Bold)
+                        Text("Large Library Scan", color = MaterialTheme.colorScheme.onSurface, fontWeight = FontWeight.Bold)
                     }
                 },
                 text = {
                     Text(
                         "You have a large storage library (>10,000 files). Scanning all files for duplicates and large sizes may take some time. Would you like to continue scanning all files or process the files scanned so far?",
-                        color = Color.LightGray
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 },
                 confirmButton = {
                     Button(
-                        onClick = {
-                            showLargeScanPrompt = false
-                            viewModel.resumeScan(true)
-                        },
-                        colors = ButtonDefaults.buttonColors(containerColor = EmeraldGreen)
+                        onClick = { viewModel.resumeScan(true) },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = MaterialTheme.colorScheme.primary,
+                            contentColor = MaterialTheme.colorScheme.onPrimary
+                        )
                     ) {
-                        Text("Continue Full Scan", color = Color.White, fontWeight = FontWeight.Bold)
+                        Text("Continue Full Scan", fontWeight = FontWeight.Bold)
                     }
                 },
                 dismissButton = {
-                    TextButton(
-                        onClick = {
-                            showLargeScanPrompt = false
-                            viewModel.resumeScan(false)
-                        }
-                    ) {
-                        Text("Stop Here", color = Color.Gray)
+                    TextButton(onClick = { viewModel.resumeScan(false) }) {
+                        Text("Stop Here", color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 },
-                containerColor = Charcoal,
+                containerColor = MaterialTheme.colorScheme.surface,
                 shape = RoundedCornerShape(16.dp)
             )
         }
@@ -2529,12 +2978,10 @@ fun UninstallerTopBar(
     @OptIn(ExperimentalMaterial3Api::class)
     CenterAlignedTopAppBar(
         navigationIcon = {
-            CompositionLocalProvider(LocalMinimumInteractiveComponentEnforcement provides false) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy((-2).dp),
-                    modifier = Modifier.padding(start = 4.dp)
-                ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.padding(start = 4.dp)
+            ) {
                     if (title == "HISTORY") {
                         if (onHomeClick != null) {
                             IconButton(onClick = onHomeClick) {
@@ -2609,7 +3056,6 @@ fun UninstallerTopBar(
                         }
                     }
                 }
-            }
         },
         title = {
             when (title) {
@@ -2631,12 +3077,10 @@ fun UninstallerTopBar(
             }
         },
         actions = {
-            CompositionLocalProvider(LocalMinimumInteractiveComponentEnforcement provides false) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy((-2).dp),
-                    modifier = Modifier.padding(end = 4.dp)
-                ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.padding(end = 4.dp)
+            ) {
                     if (title == "HISTORY") {
                         IconButton(onClick = onThemeToggle) {
                             Icon(
@@ -2673,7 +3117,6 @@ fun UninstallerTopBar(
                         }
                     }
                 }
-            }
         },
         colors = TopAppBarDefaults.centerAlignedTopAppBarColors(containerColor = Color.Transparent)
     )
@@ -2692,47 +3135,39 @@ fun Context.findActivity(): Activity? {
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 fun HomeScreen(
-    apps: List<AppInfo>, 
+    apps: List<AppInfo>,
     storage: StorageInfo,
     cachedIcons: Set<String>,
     isRefreshing: Boolean,
     sortBy: String,
     isAscending: Boolean,
     storageThreshold: Float,
+    selectedPackages: Set<String>,
+    onTogglePackage: (String) -> Unit,
+    onSelectAllPackages: (Collection<String>) -> Unit,
+    onClearSelection: () -> Unit,
     onSortChange: (String, Boolean) -> Unit,
     onUninstallRequest: (AppInfo, Boolean) -> Unit,
     onDeepCleanStart: () -> Unit,
     onExtract: (AppInfo) -> Unit,
     onRefreshButton: () -> Unit,
     onSwipeRefresh: () -> Unit,
-    onBulkUninstall: (List<AppInfo>, () -> Unit) -> Unit = { _, action -> action() },
+    onBulkUninstall: (List<AppInfo>) -> Unit,
     isBulkAdUnlocked: Boolean,
-    onTabClicked: () -> Unit = {},
-    onTabSwiped: () -> Unit = {},
-    onSelectAll: () -> Unit = {},
-    onSelectionChanged: (Int) -> Unit = {},
     isPremium: Boolean = false
 ) {
     var searchQuery by remember { mutableStateOf("") }
-    val selectedApps = remember { mutableStateListOf<AppInfo>() }
     val pagerState = rememberPagerState(pageCount = { 2 })
-    var previousPage by remember { mutableIntStateOf(0) }
     val coroutineScope = rememberCoroutineScope()
     val isRewardedReady by AdManager.isRewardedReadyFlow.collectAsState()
     val nativeAdsAllowed by AdManager.nativeAdsAllowed.collectAsState()
     val showNativeAds = !isPremium && nativeAdsAllowed
+    var showUsageDisclosure by rememberSaveable { mutableStateOf(false) }
 
     LaunchedEffect(isPremium) {
         if (isPremium) AdManager.clearNativeAds()
     }
-    
-    LaunchedEffect(pagerState.currentPage) {
-        if (pagerState.currentPage != previousPage) {
-            onTabSwiped()
-            previousPage = pagerState.currentPage
-        }
-    }
-    
+
     var showSortMenu by remember { mutableStateOf(false) }
 
     val filteredApps = remember(searchQuery, apps, sortBy, isAscending) {
@@ -2746,8 +3181,11 @@ fun HomeScreen(
         if (isAscending) sorted else sorted.reversed()
     }
 
-    val userApps = filteredApps.filter { !it.isSystem }
-    val systemApps = filteredApps.filter { it.isSystem }
+    val userApps = remember(filteredApps) { filteredApps.filter { !it.isSystem } }
+    val systemApps = remember(filteredApps) { filteredApps.filter { it.isSystem } }
+    val selectedApps = remember(apps, selectedPackages) {
+        apps.filter { !it.isSystem && selectedPackages.contains(it.packageName) }
+    }
 
     var appActionToShow by remember { mutableStateOf<AppInfo?>(null) }
     val context = LocalContext.current
@@ -2760,22 +3198,39 @@ fun HomeScreen(
         systemListState.scrollToItem(0)
     }
 
-    // Compute usage access here so it's in scope for the sort menu
-    val hasUsageAccess = (context.getSystemService(Context.APP_OPS_SERVICE) as AppOpsManager).let {
-        val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            it.unsafeCheckOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS, android.os.Process.myUid(), context.packageName)
-        } else {
-            it.checkOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS, android.os.Process.myUid(), context.packageName)
+    var hasUsageAccess by remember { mutableStateOf(false) }
+    val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        suspend fun checkUsage(): Boolean = withContext(Dispatchers.IO) {
+            val appOps = context.getSystemService(Context.APP_OPS_SERVICE) as AppOpsManager
+            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                appOps.unsafeCheckOpNoThrow(OPSTR_GET_USAGE_STATS, android.os.Process.myUid(), context.packageName)
+            } else {
+                @Suppress("DEPRECATION")
+                appOps.checkOpNoThrow(OPSTR_GET_USAGE_STATS, android.os.Process.myUid(), context.packageName)
+            }
+            mode == MODE_ALLOWED
         }
-        mode == AppOpsManager.MODE_ALLOWED
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
+                coroutineScope.launch { hasUsageAccess = checkUsage() }
+            }
+        }
+        coroutineScope.launch { hasUsageAccess = checkUsage() }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
+
+    var bannerHeightPx by remember { mutableIntStateOf(0) }
+    val density = androidx.compose.ui.platform.LocalDensity.current
+    val bannerHeightDp = with(density) { bannerHeightPx.toDp() }
 
     Box(modifier = Modifier.fillMaxSize()) {
         // Reduce horizontal inset so app list rows span closer to screen edges
         Column(modifier = Modifier.fillMaxSize().padding(horizontal = 8.dp)) {
-            // 1. Unified Search & Sort Row — same height as toggle row (36dp)
+            // 1. Unified Search & Sort Row
             Row(
-                modifier = Modifier.fillMaxWidth().height(36.dp),
+                modifier = Modifier.fillMaxWidth().heightIn(min = 36.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
@@ -2784,7 +3239,7 @@ fun HomeScreen(
                     onValueChange = { searchQuery = it },
                     modifier = Modifier
                         .weight(1f)
-                        .fillMaxHeight()
+                        .heightIn(min = 36.dp)
                         .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.3f), RoundedCornerShape(8.dp)),
                     singleLine = true,
                     textStyle = androidx.compose.ui.text.TextStyle(
@@ -2794,7 +3249,7 @@ fun HomeScreen(
                     ),
                     decorationBox = { innerTextField ->
                         Row(
-                            Modifier.padding(horizontal = 6.dp),
+                            Modifier.padding(horizontal = 6.dp, vertical = 8.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Icon(Icons.Default.Search, null, tint = EmeraldGreen, modifier = Modifier.size(14.dp))
@@ -2829,18 +3284,14 @@ fun HomeScreen(
                         sortOptions.forEach { (key, label) ->
                             DropdownMenuItem(
                                 text = { Text(label) },
-                                trailingIcon = { if(sortBy == key) Icon(Icons.Default.Check, null, Modifier.size(16.dp)) },
-                                onClick = { 
+                                trailingIcon = { if (sortBy == key) Icon(Icons.Default.Check, null, Modifier.size(16.dp)) },
+                                onClick = {
                                     if (key == "Date (Used)" && !hasUsageAccess) {
-                                        try {
-                                            context.startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS))
-                                        } catch (e: Exception) {
-                                            context.startActivity(Intent(Settings.ACTION_SETTINGS))
-                                        }
+                                        showUsageDisclosure = true
                                     } else {
                                         onSortChange(key, isAscending)
                                     }
-                                    showSortMenu = false 
+                                    showSortMenu = false
                                 }
                             )
                         }
@@ -2856,20 +3307,20 @@ fun HomeScreen(
 
             // 2. Storage Alert & Info Row Merged
             val isCritical = storage.percentUsed >= storageThreshold
-            
-            Spacer(modifier = Modifier.height(8.dp)) // Reduced for tighter vertical flow
-            
+
+            Spacer(modifier = Modifier.height(8.dp))
+
             val usedPercent = (storage.percentUsed * 100).toInt()
             val freePercent = 100 - usedPercent
 
             Surface(
-                modifier = Modifier.fillMaxWidth().height(36.dp),
+                modifier = Modifier.fillMaxWidth().heightIn(min = 36.dp),
                 color = if (isCritical) Color.Red.copy(alpha = 0.08f) else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.2f),
                 shape = RoundedCornerShape(8.dp),
-                border = if (isCritical) androidx.compose.foundation.BorderStroke(1.dp, Color.Red.copy(alpha = 0.4f)) else null
+                border = if (isCritical) BorderStroke(1.dp, Color.Red.copy(alpha = 0.4f)) else null
             ) {
                 Row(
-                    Modifier.fillMaxSize().padding(horizontal = 12.dp),
+                    Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
@@ -2910,24 +3361,21 @@ fun HomeScreen(
             // 3. Compact Tabs & Select All
             Spacer(modifier = Modifier.height(12.dp))
             Row(
-                modifier = Modifier.fillMaxWidth().height(36.dp),
+                modifier = Modifier.fillMaxWidth().heightIn(min = 36.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                val currentVisibleApps = if (pagerState.currentPage == 0) userApps else systemApps
-                val isAllSelected = selectedApps.isNotEmpty() && currentVisibleApps.isNotEmpty() && selectedApps.size >= currentVisibleApps.size
-                
+                val userAppPackages = remember(userApps) { userApps.map { it.packageName } }
+                val isAllSelected = selectedPackages.isNotEmpty() && userAppPackages.isNotEmpty() &&
+                    userAppPackages.all { selectedPackages.contains(it) }
+
                 if (pagerState.currentPage == 0) {
                     Checkbox(
                         checked = isAllSelected,
-                        onCheckedChange = { 
+                        onCheckedChange = {
                             if (isAllSelected) {
-                                selectedApps.clear()
-                                onSelectionChanged(0)
-                            }
-                            else {
-                                selectedApps.clear()
-                                selectedApps.addAll(currentVisibleApps)
-                                onSelectAll() // fire interstitial ad on Select All
+                                onClearSelection()
+                            } else {
+                                onSelectAllPackages(userAppPackages)
                             }
                         },
                         colors = CheckboxDefaults.colors(checkedColor = EmeraldGreen, uncheckedColor = Color.Gray.copy(alpha = 0.5f)),
@@ -2940,14 +3388,14 @@ fun HomeScreen(
                 Row(
                     modifier = Modifier
                         .weight(1f)
-                        .fillMaxHeight()
+                        .heightIn(min = 36.dp)
                         .clip(RoundedCornerShape(18.dp))
                         .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f))
                         .padding(2.dp)
                 ) {
                     val userCount = if (searchQuery.isEmpty()) apps.count { !it.isSystem } else userApps.size
                     val systemCount = if (searchQuery.isEmpty()) apps.count { it.isSystem } else systemApps.size
-                    
+
                     val userTabStr = stringResource(R.string.tab_user, userCount)
                     val systemTabStr = stringResource(R.string.tab_system, systemCount)
 
@@ -2956,11 +3404,10 @@ fun HomeScreen(
                         Box(
                             modifier = Modifier
                                 .weight(1f)
-                                .fillMaxHeight()
+                                .heightIn(min = 32.dp)
                                 .clip(RoundedCornerShape(16.dp))
-                                .background(if (isSelected) EmeraldGreen else Color.Transparent)
+                                .background(if (isSelected) MaterialTheme.colorScheme.primary else Color.Transparent)
                                 .clickable {
-                                    onTabClicked()
                                     coroutineScope.launch { pagerState.animateScrollToPage(index) }
                                 },
                             contentAlignment = Alignment.Center
@@ -2968,7 +3415,7 @@ fun HomeScreen(
                             Text(
                                 text = title,
                                 fontSize = 13.sp,
-                                color = if (isSelected) Color.White else MaterialTheme.colorScheme.onSurface,
+                                color = if (isSelected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
                                 fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium
                             )
                         }
@@ -2979,6 +3426,12 @@ fun HomeScreen(
             Spacer(modifier = Modifier.height(8.dp))
 
             // 4. Content Pager with Pull-to-Refresh
+            val listBottomPadding = when {
+                selectedApps.isNotEmpty() -> 112.dp
+                isPremium -> 88.dp
+                else -> (bannerHeightDp + 88.dp).coerceAtLeast(140.dp)
+            }
+
             PullToRefreshBox(
                 isRefreshing = isRefreshing,
                 onRefresh = { onSwipeRefresh() },
@@ -2994,24 +3447,18 @@ fun HomeScreen(
                         state = if (page == 0) userListState else systemListState,
                         modifier = Modifier.fillMaxSize(),
                         verticalArrangement = Arrangement.spacedBy(4.dp),
-                        contentPadding = PaddingValues(bottom = 80.dp)
+                        contentPadding = PaddingValues(bottom = listBottomPadding)
                     ) {
                         val chunks = pageApps.chunked(5)
                         chunks.forEachIndexed { chunkIndex, chunk ->
                             items(chunk, key = { it.packageName }) { app ->
-                                val isSelected = selectedApps.contains(app)
+                                val isSelected = !app.isSystem && selectedPackages.contains(app.packageName)
                                 AppRow(
                                     app = app,
                                     isIconCached = cachedIcons.contains(app.packageName),
                                     isSelected = isSelected,
                                     onToggle = {
-                                        if (isSelected) {
-                                            selectedApps.remove(app)
-                                            if (selectedApps.isEmpty()) onSelectionChanged(0)
-                                        } else {
-                                            selectedApps.add(app)
-                                            onSelectionChanged(selectedApps.size)
-                                        }
+                                        if (!app.isSystem) onTogglePackage(app.packageName)
                                     },
                                     onMenuClick = { appActionToShow = app }
                                 )
@@ -3032,20 +3479,15 @@ fun HomeScreen(
 
         // 5. Storage Sweep Floating Button
         if (selectedApps.isEmpty()) {
-            // Measure the banner ad height so FAB always clears it on all screen sizes
-            var bannerHeightPx by remember { mutableIntStateOf(0) }
-            val density = androidx.compose.ui.platform.LocalDensity.current
-            val bannerHeightDp = with(density) { bannerHeightPx.toDp() }
-            // If premium, use standard 16dp. Otherwise, sit exactly at the top of the banner (0dp gap)
-            val fabBottomPadding = if (isPremium) 16.dp else bannerHeightDp.coerceAtLeast(16.dp)
+            val fabBottomPadding = if (isPremium) 16.dp else (bannerHeightDp + 16.dp)
 
-            androidx.compose.material3.SmallFloatingActionButton(
+            SmallFloatingActionButton(
                 onClick = onDeepCleanStart,
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
                     .padding(bottom = fabBottomPadding, end = 16.dp),
-                containerColor = EmeraldGreen,
-                contentColor = Color.White,
+                containerColor = MaterialTheme.colorScheme.primary,
+                contentColor = MaterialTheme.colorScheme.onPrimary,
                 shape = RoundedCornerShape(16.dp)
             ) {
                 Row(modifier = Modifier.padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -3071,100 +3513,158 @@ fun HomeScreen(
         // 7. Bulk Action Bar (At the absolute bottom)
         if (selectedApps.isNotEmpty()) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.BottomCenter) {
-                val currentVisibleApps = if (pagerState.currentPage == 0) userApps else systemApps
+                val userAppPackages = remember(userApps) { userApps.map { it.packageName } }
+                val isAllSelected = userAppPackages.isNotEmpty() && userAppPackages.all { selectedPackages.contains(it) }
+                val isAdUnlockedForSelection = isPremium || !isRewardedReady || isBulkAdUnlocked
                 BulkActionBar(
                     count = selectedApps.size,
                     reclaimedSpace = formatSize(selectedApps.sumOf { it.sizeBytes }),
-                    isAdUnlocked = if (isPremium) true else (if (selectedApps.size == 1) !isRewardedReady || isBulkAdUnlocked else !isRewardedReady),
+                    isAdUnlocked = isAdUnlockedForSelection,
+                    showSelectAll = pagerState.currentPage == 0,
                     onUninstall = {
                         val appsToUninstall = selectedApps.toList()
-                        if (appsToUninstall.size == 1) {
-                            val action = {
+                        val executeUninstall = {
+                            if (appsToUninstall.size == 1) {
                                 onUninstallRequest(appsToUninstall.first(), false)
-                                selectedApps.clear()
-                                onSelectionChanged(0)
-                            }
-                            if (!isPremium && AdManager.isRewardedReady() && !isBulkAdUnlocked) {
-                                AdManager.showRewarded(onRewardEarned = action, onDismiss = {})
                             } else {
-                                // Category 2: Single uninstall from bar
-                                onUninstallRequest(appsToUninstall.first(), false)
-                                selectedApps.clear()
-                                onSelectionChanged(0)
+                                onBulkUninstall(appsToUninstall)
+                            }
+                        }
+                        if (!isPremium && AdManager.isRewardedReady() && !isBulkAdUnlocked) {
+                            val act = context.findActivity()
+                            if (act != null) {
+                                AdManager.showRewarded(
+                                    activity = act,
+                                    onRewardEarned = { executeUninstall() },
+                                    onAdClosedWithoutReward = {
+                                        Toast.makeText(context, "Watch the full ad to unlock bulk uninstall.", Toast.LENGTH_SHORT).show()
+                                    },
+                                    onAdUnavailable = { executeUninstall() }
+                                )
+                            } else {
+                                executeUninstall()
                             }
                         } else {
-                            onBulkUninstall(appsToUninstall) {
-                                appsToUninstall.forEach { 
-                                    try {
-                                        val intent = Intent(Intent.ACTION_DELETE).apply {
-                                            data = Uri.parse("package:${it.packageName}")
-                                        }
-                                        context.startActivity(intent)
-                                    } catch (e: Exception) {}
-                                }
-                                selectedApps.clear()
-                                onSelectionChanged(0)
-                            }
+                            executeUninstall()
                         }
                     },
                     onSelectAll = {
-                        if (selectedApps.size == currentVisibleApps.size) {
-                            selectedApps.clear()
-                            onSelectionChanged(0)
+                        if (isAllSelected) {
+                            onClearSelection()
                         } else {
-                            selectedApps.clear()
-                            selectedApps.addAll(currentVisibleApps)
-                            onSelectAll()
+                            onSelectAllPackages(userAppPackages)
                         }
                     },
-                    isAllSelected = selectedApps.size >= currentVisibleApps.size && currentVisibleApps.isNotEmpty()
+                    isAllSelected = isAllSelected
                 )
             }
         }
     }
-        
-        // App Action Dialog
-        appActionToShow?.let { app ->
-            AppActionDialog(
-                app = app,
-                isIconCached = cachedIcons.contains(app.packageName),
-                onDismiss = { appActionToShow = null },
-                onUninstall = { 
-                    // Category 1: Always-On Uninstall
-                    onUninstallRequest(app, true)
-                    appActionToShow = null
-                },
-                onLaunch = {
-                    try {
-                        val intent = context.packageManager.getLaunchIntentForPackage(app.packageName)
-                        intent?.let { context.startActivity(it) }
-                    } catch (e: Exception) {}
-                    appActionToShow = null
-                },
-                onDetails = {
-                    try {
-                        val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
-                            data = Uri.parse("package:${app.packageName}")
+
+    if (showUsageDisclosure) {
+        AlertDialog(
+            onDismissRequest = { showUsageDisclosure = false },
+            containerColor = MaterialTheme.colorScheme.surface,
+            title = {
+                Text(
+                    text = stringResource(R.string.disclosure_usage_title),
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+            },
+            text = {
+                Text(
+                    text = stringResource(R.string.disclosure_usage_message),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showUsageDisclosure = false
+                        AdManager.suppressNextAppOpenOnResume()
+                        try {
+                            context.startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS))
+                        } catch (_: ActivityNotFoundException) {
+                            try {
+                                context.startActivity(Intent(Settings.ACTION_SETTINGS))
+                            } catch (_: ActivityNotFoundException) {
+                                Toast.makeText(context, "Unable to open settings", Toast.LENGTH_SHORT).show()
+                            }
                         }
-                        context.startActivity(intent)
-                    } catch (e: Exception) {}
-                    appActionToShow = null
-                },
-                onExtract = {
-                    onExtract(app)
-                    appActionToShow = null
-                },
-                onShare = {
-                    val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                        type = "text/plain"
-                        val contextPackage = context.packageName
-                        putExtra(Intent.EXTRA_TEXT, context.getString(R.string.share_specific_app, app.name, app.packageName, contextPackage))
-                    }
-                    context.startActivity(Intent.createChooser(shareIntent, context.getString(R.string.action_share)))
-                    appActionToShow = null
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.primary,
+                        contentColor = MaterialTheme.colorScheme.onPrimary
+                    )
+                ) {
+                    Text(stringResource(R.string.disclosure_action_continue), fontWeight = FontWeight.Bold)
                 }
-            )
-        }
+            },
+            dismissButton = {
+                TextButton(onClick = { showUsageDisclosure = false }) {
+                    Text(stringResource(R.string.action_cancel), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+        )
+    }
+
+    // App Action Dialog
+    appActionToShow?.let { app ->
+        AppActionDialog(
+            app = app,
+            isIconCached = cachedIcons.contains(app.packageName),
+            onDismiss = { appActionToShow = null },
+            onUninstall = {
+                onUninstallRequest(app, true)
+                appActionToShow = null
+            },
+            onLaunch = {
+                AdManager.suppressNextAppOpenOnResume()
+                try {
+                    val intent = context.packageManager.getLaunchIntentForPackage(app.packageName)
+                    if (intent != null) {
+                        context.startActivity(intent)
+                    } else {
+                        Toast.makeText(context, "App cannot be launched", Toast.LENGTH_SHORT).show()
+                    }
+                } catch (_: ActivityNotFoundException) {
+                    Toast.makeText(context, "App cannot be launched", Toast.LENGTH_SHORT).show()
+                }
+                appActionToShow = null
+            },
+            onDetails = {
+                AdManager.suppressNextAppOpenOnResume()
+                try {
+                    val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                        data = Uri.parse("package:${app.packageName}")
+                    }
+                    context.startActivity(intent)
+                } catch (_: ActivityNotFoundException) {
+                    Toast.makeText(context, "Unable to open app details", Toast.LENGTH_SHORT).show()
+                }
+                appActionToShow = null
+            },
+            onExtract = {
+                onExtract(app)
+                appActionToShow = null
+            },
+            onShare = {
+                AdManager.suppressNextAppOpenOnResume()
+                val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    val contextPackage = context.packageName
+                    putExtra(Intent.EXTRA_TEXT, context.getString(R.string.share_specific_app, app.name, app.packageName, contextPackage))
+                }
+                try {
+                    context.startActivity(Intent.createChooser(shareIntent, context.getString(R.string.action_share)))
+                } catch (_: ActivityNotFoundException) {
+                    Toast.makeText(context, "No app available to share", Toast.LENGTH_SHORT).show()
+                }
+                appActionToShow = null
+            }
+        )
+    }
 }
 
 @Composable
@@ -3206,9 +3706,9 @@ fun AppRow(app: AppInfo, isIconCached: Boolean, isSelected: Boolean, onToggle: (
             }
 
             // App icon — shows placeholder until lazy icon loads
-            val iconFile = File(context.cacheDir, "icons_cache/${app.packageName}.png")
-            
-            if (isIconCached && iconFile.exists()) {
+            val iconFile = remember(app.packageName) { File(context.cacheDir, "icons_cache/${app.packageName}.png") }
+
+            if (isIconCached) {
                 AsyncImage(
                     model = coil.request.ImageRequest.Builder(context)
                         .data(iconFile)
@@ -3247,9 +3747,9 @@ fun AppRow(app: AppInfo, isIconCached: Boolean, isSelected: Boolean, onToggle: (
                 }
             }
 
-            // Right Side: 3 Dots Menu
-            IconButton(onClick = onMenuClick, modifier = Modifier.size(24.dp)) {
-                Icon(Icons.Default.MoreVert, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+            // Right Side: 3 Dots Menu (preserve >=48dp touch target)
+            IconButton(onClick = onMenuClick) {
+                Icon(Icons.Default.MoreVert, contentDescription = "App actions", tint = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
     }
@@ -3275,14 +3775,14 @@ fun AppActionDialog(
         title = {
             Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.fillMaxWidth()) {
                 val context = LocalContext.current
-                val iconFile = File(context.cacheDir, "icons_cache/${app.packageName}.png")
-                
+                val iconFile = remember(app.packageName) { File(context.cacheDir, "icons_cache/${app.packageName}.png") }
+
                 Surface(
-                    shape = CircleShape, 
-                    border = androidx.compose.foundation.BorderStroke(2.dp, EmeraldGreen.copy(alpha = 0.5f)),
+                    shape = CircleShape,
+                    border = BorderStroke(2.dp, EmeraldGreen.copy(alpha = 0.5f)),
                     shadowElevation = 4.dp
                 ) {
-                    if (isIconCached && iconFile.exists()) {
+                    if (isIconCached) {
                         AsyncImage(
                             model = coil.request.ImageRequest.Builder(context)
                                 .data(iconFile)
@@ -3511,13 +4011,21 @@ fun ActionMenuItem(icon: ImageVector, label: String, color: Color, onClick: () -
 }
 
 @Composable
-fun BulkActionBar(count: Int, reclaimedSpace: String, isAdUnlocked: Boolean, onUninstall: () -> Unit, onSelectAll: () -> Unit, isAllSelected: Boolean) {
+fun BulkActionBar(
+    count: Int,
+    reclaimedSpace: String,
+    isAdUnlocked: Boolean,
+    showSelectAll: Boolean = true,
+    onUninstall: () -> Unit,
+    onSelectAll: () -> Unit,
+    isAllSelected: Boolean
+) {
     Surface(
         modifier = Modifier.fillMaxWidth().padding(bottom = 16.dp),
         color = MaterialTheme.colorScheme.surface,
         shape = RoundedCornerShape(24.dp),
         shadowElevation = 16.dp,
-        border = androidx.compose.foundation.BorderStroke(1.dp, if (isAdUnlocked) LogoPurple.copy(alpha = 0.2f) else EmeraldGreen.copy(alpha = 0.4f))
+        border = BorderStroke(1.dp, if (isAdUnlocked) LogoPurple.copy(alpha = 0.2f) else EmeraldGreen.copy(alpha = 0.4f))
     ) {
         Row(
             modifier = Modifier.padding(16.dp),
@@ -3526,8 +4034,15 @@ fun BulkActionBar(count: Int, reclaimedSpace: String, isAdUnlocked: Boolean, onU
         ) {
             Column {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Checkbox(checked = isAllSelected, onCheckedChange = { onSelectAll() }, colors = CheckboxDefaults.colors(checkedColor = EmeraldGreen))
-                    Text(text = stringResource(R.string.items_selected_count, count), fontWeight = FontWeight.ExtraBold, color = LogoPurple)
+                    if (showSelectAll) {
+                        Checkbox(checked = isAllSelected, onCheckedChange = { onSelectAll() }, colors = CheckboxDefaults.colors(checkedColor = EmeraldGreen))
+                    }
+                    Text(
+                        text = stringResource(R.string.items_selected_count, count),
+                        fontWeight = FontWeight.ExtraBold,
+                        color = LogoPurple,
+                        modifier = if (!showSelectAll) Modifier.padding(start = 12.dp) else Modifier
+                    )
                 }
                 Text(
                     text = stringResource(R.string.reclaiming_space, reclaimedSpace),
@@ -3537,11 +4052,12 @@ fun BulkActionBar(count: Int, reclaimedSpace: String, isAdUnlocked: Boolean, onU
                     modifier = Modifier.padding(start = 12.dp)
                 )
             }
-            
-            val containerColor = if (isAdUnlocked) LogoPurple else EmeraldGreen
+
+            val containerColor = if (isAdUnlocked) LogoPurple else MaterialTheme.colorScheme.primary
+            val contentColor = if (isAdUnlocked) Color.White else MaterialTheme.colorScheme.onPrimary
             Button(
                 onClick = onUninstall,
-                colors = ButtonDefaults.buttonColors(containerColor = containerColor, contentColor = Color.White),
+                colors = ButtonDefaults.buttonColors(containerColor = containerColor, contentColor = contentColor),
                 shape = RoundedCornerShape(16.dp),
                 elevation = ButtonDefaults.buttonElevation(defaultElevation = 4.dp),
                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp)
@@ -3660,17 +4176,22 @@ private fun getMimeType(file: java.io.File): String {
 }
 
 fun openFile(context: android.content.Context, file: java.io.File) {
-    try {
+    val uri = try {
         val authority = "${context.packageName}.provider"
-        val uri = androidx.core.content.FileProvider.getUriForFile(context, authority, file)
+        androidx.core.content.FileProvider.getUriForFile(context, authority, file)
+    } catch (_: IllegalArgumentException) {
+        Toast.makeText(context, "Unable to share this file path", Toast.LENGTH_SHORT).show()
+        return
+    }
+    try {
         val mimeType = context.contentResolver.getType(uri) ?: getMimeType(file)
-        val intent = android.content.Intent(android.content.Intent.ACTION_VIEW).apply {
+        val intent = Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(uri, mimeType)
-            addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
-        context.startActivity(android.content.Intent.createChooser(intent, "Open file with"))
-    } catch (e: Exception) {
-        android.widget.Toast.makeText(context, "No application found to open this file", android.widget.Toast.LENGTH_SHORT).show()
+        context.startActivity(Intent.createChooser(intent, "Open file with"))
+    } catch (_: ActivityNotFoundException) {
+        Toast.makeText(context, "No application found to open this file", Toast.LENGTH_SHORT).show()
     }
 }
 
@@ -3740,12 +4261,15 @@ fun ApkThumbnail(file: java.io.File, modifier: Modifier = Modifier) {
     }
 
     if (iconDrawable != null) {
-        androidx.compose.ui.viewinterop.AndroidView(
+        AndroidView(
             factory = { ctx ->
-                android.widget.ImageView(ctx).apply {
-                    scaleType = android.widget.ImageView.ScaleType.CENTER_CROP
+                ImageView(ctx).apply {
+                    scaleType = ImageView.ScaleType.CENTER_CROP
                     setImageDrawable(iconDrawable)
                 }
+            },
+            update = { imageView ->
+                imageView.setImageDrawable(iconDrawable)
             },
             modifier = modifier.fillMaxSize()
         )
@@ -3762,16 +4286,19 @@ fun AudioThumbnail(file: java.io.File, modifier: Modifier = Modifier) {
     if (artwork == null) {
         LaunchedEffect(file) {
             kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                val retriever = android.media.MediaMetadataRetriever()
                 try {
-                    val retriever = android.media.MediaMetadataRetriever()
                     retriever.setDataSource(file.absolutePath)
                     val art = retriever.embeddedPicture
-                    retriever.release()
                     if (art != null) {
                         android.graphics.BitmapFactory.decodeByteArray(art, 0, art.size)
                     } else null
-                } catch (e: java.lang.Exception) {
+                } catch (_: Exception) {
                     null
+                } finally {
+                    try {
+                        retriever.release()
+                    } catch (_: Exception) {}
                 }
             }?.let { bitmap ->
                 ThumbnailCache.put(file.absolutePath, bitmap)
@@ -3960,7 +4487,7 @@ fun CacheTabContent(
                 items(items, key = { it.file.absolutePath }) { item ->
                     val size = item.size
                     Card(
-                        colors = CardDefaults.cardColors(containerColor = Charcoal),
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)),
                         shape = RoundedCornerShape(12.dp),
                         modifier = Modifier
                             .fillMaxWidth()
@@ -3975,7 +4502,7 @@ fun CacheTabContent(
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
                                     text = item.file.name,
-                                    color = Color.White,
+                                    color = MaterialTheme.colorScheme.onSurface,
                                     fontWeight = FontWeight.Bold,
                                     fontSize = 15.sp
                                 )
@@ -4073,7 +4600,7 @@ fun DuplicatesTabContent(
                     item(key = "header_$groupIndex") {
                         Text(
                             text = "Group ${groupIndex + 1} (Size: ${formatSize(group.fileSize)})",
-                            color = Color.LightGray,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
                             fontWeight = FontWeight.Bold,
                             fontSize = 13.sp,
                             modifier = Modifier.padding(vertical = 4.dp)
@@ -4082,10 +4609,9 @@ fun DuplicatesTabContent(
 
                     items(group.files, key = { it.file.absolutePath }) { item ->
                         val isImage = item.file.extension.lowercase() in setOf("jpg", "jpeg", "png", "gif", "webp", "bmp")
-                        val isVideo = item.file.extension.lowercase() in setOf("mp4", "mkv", "avi", "3gp", "webm", "mov")
-                        
+
                         Card(
-                            colors = CardDefaults.cardColors(containerColor = Charcoal),
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)),
                             shape = RoundedCornerShape(12.dp),
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -4137,7 +4663,7 @@ fun DuplicatesTabContent(
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
                                         text = item.file.name,
-                                        color = Color.White,
+                                        color = MaterialTheme.colorScheme.onSurface,
                                         fontWeight = FontWeight.Bold,
                                         fontSize = 14.sp,
                                         maxLines = 1,
@@ -4146,7 +4672,7 @@ fun DuplicatesTabContent(
                                     Spacer(modifier = Modifier.height(2.dp))
                                     Text(
                                         text = item.file.parentFile?.name ?: "",
-                                        color = Color.Gray,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         fontSize = 11.sp,
                                         maxLines = 1
                                     )
@@ -4154,8 +4680,8 @@ fun DuplicatesTabContent(
                                     val isOldest = group.files.firstOrNull()?.file == item.file
                                     Row(verticalAlignment = Alignment.CenterVertically) {
                                         Text(
-                                            text = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.getDefault()).format(java.util.Date(item.file.lastModified())),
-                                            color = Color.Gray,
+                                            text = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.getDefault()).format(java.util.Date(item.lastModified)),
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
                                             fontSize = 10.sp
                                         )
                                         if (isOldest) {
@@ -4202,7 +4728,7 @@ fun LargeFilesTabContent(
         val filtered = items.filter { it.size >= currentThreshold }
         when (sortBy) {
             "Size" -> if (isAscending) filtered.sortedBy { it.size } else filtered.sortedByDescending { it.size }
-            "Date" -> if (isAscending) filtered.sortedBy { it.file.lastModified() } else filtered.sortedByDescending { it.file.lastModified() }
+            "Date" -> if (isAscending) filtered.sortedBy { it.lastModified } else filtered.sortedByDescending { it.lastModified }
             else -> if (isAscending) filtered.sortedBy { it.file.name.lowercase() } else filtered.sortedByDescending { it.file.name.lowercase() }
         }
     }
@@ -4231,22 +4757,22 @@ fun LargeFilesTabContent(
                 Row(
                     modifier = Modifier
                         .clickable { expanded = true }
-                        .background(Charcoal, RoundedCornerShape(8.dp))
+                        .background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(8.dp))
                         .padding(horizontal = 12.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(currentLabel, color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                    Text(currentLabel, color = MaterialTheme.colorScheme.onSurface, fontSize = 13.sp, fontWeight = FontWeight.Bold)
                     Spacer(modifier = Modifier.width(4.dp))
-                    Icon(Icons.Default.ArrowDropDown, null, tint = Color.White)
+                    Icon(Icons.Default.ArrowDropDown, null, tint = MaterialTheme.colorScheme.onSurface)
                 }
                 DropdownMenu(
                     expanded = expanded,
                     onDismissRequest = { expanded = false },
-                    modifier = Modifier.background(Charcoal)
+                    modifier = Modifier.background(MaterialTheme.colorScheme.surface)
                 ) {
                     thresholds.forEach { (mb, label) ->
                         DropdownMenuItem(
-                            text = { Text(label, color = Color.White) },
+                            text = { Text(label, color = MaterialTheme.colorScheme.onSurface) },
                             onClick = {
                                 onThresholdChange(mb * 1024 * 1024)
                                 expanded = false
@@ -4270,22 +4796,22 @@ fun LargeFilesTabContent(
                 Row(
                     modifier = Modifier
                         .clickable { sortMenuExpanded = true }
-                        .background(Charcoal, RoundedCornerShape(8.dp))
+                        .background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(8.dp))
                         .padding(horizontal = 12.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(sortLabel, color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                    Text(sortLabel, color = MaterialTheme.colorScheme.onSurface, fontSize = 13.sp, fontWeight = FontWeight.Bold)
                     Spacer(modifier = Modifier.width(4.dp))
-                    Icon(Icons.Default.ArrowDropDown, null, tint = Color.White)
+                    Icon(Icons.Default.ArrowDropDown, null, tint = MaterialTheme.colorScheme.onSurface)
                 }
                 DropdownMenu(
                     expanded = sortMenuExpanded,
                     onDismissRequest = { sortMenuExpanded = false },
-                    modifier = Modifier.background(Charcoal)
+                    modifier = Modifier.background(MaterialTheme.colorScheme.surface)
                 ) {
                     sortOptions.forEach { option ->
                         DropdownMenuItem(
-                            text = { Text(option, color = Color.White) },
+                            text = { Text(option, color = MaterialTheme.colorScheme.onSurface) },
                             onClick = {
                                 if (sortBy == option) {
                                     isAscending = !isAscending
@@ -4333,10 +4859,9 @@ fun LargeFilesTabContent(
             ) {
                 items(visibleItems, key = { it.file.absolutePath }) { item ->
                     val isImage = item.file.extension.lowercase() in setOf("jpg", "jpeg", "png", "gif", "webp", "bmp")
-                    val isVideo = item.file.extension.lowercase() in setOf("mp4", "mkv", "avi", "3gp", "webm", "mov")
 
                     Card(
-                        colors = CardDefaults.cardColors(containerColor = Charcoal),
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)),
                         shape = RoundedCornerShape(12.dp),
                         modifier = Modifier
                             .fillMaxWidth()
@@ -4387,7 +4912,7 @@ fun LargeFilesTabContent(
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
                                     text = item.file.name,
-                                    color = Color.White,
+                                    color = MaterialTheme.colorScheme.onSurface,
                                     fontWeight = FontWeight.Bold,
                                     fontSize = 14.sp,
                                     maxLines = 1,
@@ -4396,7 +4921,7 @@ fun LargeFilesTabContent(
                                 Spacer(modifier = Modifier.height(2.dp))
                                 Text(
                                     text = item.file.absolutePath,
-                                    color = Color.Gray,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     fontSize = 11.sp,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
@@ -4437,14 +4962,25 @@ fun ImagePreviewDialog(file: java.io.File, onDismiss: () -> Unit) {
         ) {
             var scale by remember { mutableStateOf(1f) }
             var offset by remember { mutableStateOf(Offset.Zero) }
+            var containerWidth by remember { mutableIntStateOf(0) }
+            var containerHeight by remember { mutableIntStateOf(0) }
             val state = rememberTransformableState { zoomChange, offsetChange, _ ->
                 scale = (scale * zoomChange).coerceIn(1f, 5f)
-                offset += offsetChange
+                val maxX = ((scale - 1f) * containerWidth) / 2f
+                val maxY = ((scale - 1f) * containerHeight) / 2f
+                offset = Offset(
+                    x = (offset.x + offsetChange.x).coerceIn(-maxX, maxX),
+                    y = (offset.y + offsetChange.y).coerceIn(-maxY, maxY)
+                )
             }
 
             Box(
                 modifier = Modifier
                     .fillMaxSize()
+                    .onSizeChanged {
+                        containerWidth = it.width
+                        containerHeight = it.height
+                    }
                     .graphicsLayer(
                         scaleX = scale,
                         scaleY = scale,
@@ -4489,43 +5025,43 @@ fun ShredConfirmDialog(
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(Icons.Default.Warning, contentDescription = "Warning", tint = Color.Red)
                 Spacer(modifier = Modifier.width(8.dp))
-                Text("Confirm Permanent Shred", color = Color.White, fontWeight = FontWeight.Bold)
+                Text("Confirm Permanent Shred", color = MaterialTheme.colorScheme.onSurface, fontWeight = FontWeight.Bold)
             }
         },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
                     "You are about to permanently shred the selected files. This action CANNOT be undone. The files will be completely deleted.",
-                    color = Color.LightGray,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                     fontSize = 14.sp
                 )
                 Spacer(modifier = Modifier.height(8.dp))
-                Text("Breakdown:", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                Text("Breakdown:", color = MaterialTheme.colorScheme.onSurface, fontWeight = FontWeight.Bold, fontSize = 14.sp)
                 if (cacheBytes > 0) {
-                    Text("• Cache Folders: ${formatSize(cacheBytes)}", color = Color.LightGray, fontSize = 13.sp)
+                    Text("• Cache Folders: ${formatSize(cacheBytes)}", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp)
                 }
                 if (dupsBytes > 0) {
-                    Text("• Duplicate Files: ${formatSize(dupsBytes)}", color = Color.LightGray, fontSize = 13.sp)
+                    Text("• Duplicate Files: ${formatSize(dupsBytes)}", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp)
                 }
                 if (largeBytes > 0) {
-                    Text("• Large Files: ${formatSize(largeBytes)}", color = Color.LightGray, fontSize = 13.sp)
+                    Text("• Large Files: ${formatSize(largeBytes)}", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp)
                 }
             }
         },
         confirmButton = {
             Button(
                 onClick = onConfirm,
-                colors = ButtonDefaults.buttonColors(containerColor = Color.Red)
+                colors = ButtonDefaults.buttonColors(containerColor = Color.Red, contentColor = Color.White)
             ) {
-                Text("SHRED FOREVER", color = Color.White, fontWeight = FontWeight.Bold)
+                Text("SHRED FOREVER", fontWeight = FontWeight.Bold)
             }
         },
         dismissButton = {
             TextButton(onClick = onDismiss) {
-                Text("CANCEL", color = Color.Gray)
+                Text("CANCEL", color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         },
-        containerColor = Charcoal,
+        containerColor = MaterialTheme.colorScheme.surface,
         shape = RoundedCornerShape(16.dp)
     )
 }
@@ -4554,27 +5090,34 @@ fun ShredderScreen(
     val isDupsLocked = !isPremium && !dupsFree
     val isLargeLocked = !isPremium && !largeFree
     val requireRewardedAd = !isPremium && isShredRewardedAdEnabled && isRewardedReady
+    val context = LocalContext.current
 
     var selectedTab by remember { mutableStateOf(0) }
     var showConfirmDialog by remember { mutableStateOf(false) }
     var previewFile by remember { mutableStateOf<File?>(null) }
 
     // Use remember + derivedStateOf to avoid recomputing sizes on every recomposition.
-    // Use pre-cached .size to avoid disk I/O on the main thread.
+    // Exclude Pro-locked categories (APP-5).
     val selectedCacheSize by remember(result.cacheItems) {
         derivedStateOf { result.cacheItems.filter { it.isSelected }.sumOf { it.size } }
     }
-    val selectedDupsSize by remember(result.duplicateGroups) {
-        derivedStateOf { result.duplicateGroups.sumOf { group -> group.files.filter { it.isSelected }.sumOf { it.size } } }
+    val selectedDupsSize by remember(result.duplicateGroups, isDupsLocked) {
+        derivedStateOf {
+            if (isDupsLocked) 0L
+            else result.duplicateGroups.sumOf { group -> group.files.filter { it.isSelected }.sumOf { it.size } }
+        }
     }
-    val selectedLargeSize by remember(result.largeFiles, largeFileThreshold) {
-        derivedStateOf { result.largeFiles.filter { it.size >= largeFileThreshold && it.isSelected }.sumOf { it.size } }
+    val selectedLargeSize by remember(result.largeFiles, largeFileThreshold, isLargeLocked) {
+        derivedStateOf {
+            if (isLargeLocked) 0L
+            else result.largeFiles.filter { it.size >= largeFileThreshold && it.isSelected }.sumOf { it.size }
+        }
     }
     val totalSelectedSize by remember(selectedCacheSize, selectedDupsSize, selectedLargeSize) {
         derivedStateOf { selectedCacheSize + selectedDupsSize + selectedLargeSize }
     }
 
-    Box(modifier = Modifier.fillMaxSize().background(DarkBackground)) {
+    Box(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
         Column(modifier = Modifier.fillMaxSize()) {
             Row(
                 modifier = Modifier
@@ -4584,14 +5127,14 @@ fun ShredderScreen(
                 horizontalArrangement = Arrangement.Start
             ) {
                 IconButton(onClick = onCancel) {
-                    Icon(Icons.Default.ArrowBack, contentDescription = "Back", tint = Color.White)
+                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = MaterialTheme.colorScheme.onBackground)
                 }
                 Spacer(modifier = Modifier.width(8.dp))
                 Text(
                     text = "File Shredder",
                     fontSize = 20.sp,
                     fontWeight = FontWeight.Bold,
-                    color = Color.White
+                    color = MaterialTheme.colorScheme.onBackground
                 )
                 val showFreeBadge = !isPremium && (dupsFree || largeFree)
                 if (showFreeBadge) {
@@ -4602,11 +5145,11 @@ fun ShredderScreen(
 
             TabRow(
                 selectedTabIndex = selectedTab,
-                containerColor = Charcoal,
-                contentColor = Color.White,
+                containerColor = MaterialTheme.colorScheme.surface,
+                contentColor = MaterialTheme.colorScheme.onSurface,
                 indicator = { tabPositions ->
                     with(TabRowDefaults) {
-                        TabRowDefaults.Indicator(
+                        TabRowDefaults.SecondaryIndicator(
                             Modifier.tabIndicatorOffset(tabPositions[selectedTab]),
                             color = EmeraldGreen
                         )
@@ -4720,12 +5263,20 @@ fun ShredderScreen(
                     onClick = {
                         if (totalSelectedSize > 0) {
                             if (requireRewardedAd) {
-                                if (AdManager.isRewardedReady()) {
+                                val act = context.findActivity()
+                                if (act != null && AdManager.isRewardedReady()) {
                                     AdManager.showRewarded(
+                                        activity = act,
                                         onRewardEarned = {
                                             showConfirmDialog = true
                                         },
-                                        onDismiss = {}
+                                        onAdClosedWithoutReward = {
+                                            Toast.makeText(context, "Watch the full ad to shred files.", Toast.LENGTH_SHORT).show()
+                                        },
+                                        onAdUnavailable = {
+                                            AdManager.loadRewarded()
+                                            showConfirmDialog = true
+                                        }
                                     )
                                 } else {
                                     AdManager.loadRewarded()
@@ -4744,8 +5295,10 @@ fun ShredderScreen(
                         .fillMaxWidth()
                         .height(56.dp),
                     colors = ButtonDefaults.buttonColors(
-                        containerColor = EmeraldGreen,
-                        disabledContainerColor = EmeraldGreen.copy(alpha = 0.3f)
+                        containerColor = MaterialTheme.colorScheme.primary,
+                        contentColor = MaterialTheme.colorScheme.onPrimary,
+                        disabledContainerColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.3f),
+                        disabledContentColor = MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.6f)
                     ),
                     shape = RoundedCornerShape(12.dp)
                 ) {
@@ -4753,22 +5306,19 @@ fun ShredderScreen(
                         Icon(
                             imageVector = Icons.Default.PlayArrow,
                             contentDescription = null,
-                            modifier = Modifier.size(20.dp),
-                            tint = Color.White
+                            modifier = Modifier.size(20.dp)
                         )
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
                             text = "Watch Ad to SHRED ${formatSize(totalSelectedSize)}",
                             fontWeight = FontWeight.Bold,
-                            fontSize = 17.sp,
-                            color = Color.White
+                            fontSize = 17.sp
                         )
                     } else {
                         Text(
                             text = "SHRED ${formatSize(totalSelectedSize)}",
                             fontWeight = FontWeight.Bold,
-                            fontSize = 18.sp,
-                            color = Color.White
+                            fontSize = 18.sp
                         )
                     }
                 }
@@ -4803,48 +5353,47 @@ fun ShredderScreen(
     }
 }
 
-private fun calculateFolderSize(directory: java.io.File): Long {
-    var size: Long = 0
-    try {
-        directory.walkTopDown().maxDepth(10).forEach { file ->
-            if (file.isFile) size += file.length()
-        }
-    } catch (e: Exception) {}
-    return size
-}
-
 // ─── Reusable Banner Ad Composable ──────────────────────────────────────────
 @Composable
 fun BannerAdView() {
     val isPremium by BillingManager.isPremium.collectAsState()
-    if (isPremium) return
+    val canRequestAds by AdManager.canRequestAds.collectAsState()
+    val bannerAdsAllowed by AdManager.bannerAdsAllowed.collectAsState()
+    if (isPremium || !canRequestAds || !bannerAdsAllowed) return
 
     var isAdLoaded by remember { mutableStateOf(false) }
     val context = LocalContext.current
-    // Use MaterialTheme colorScheme so banner label follows the app's theme toggle
-    val contentColor = MaterialTheme.colorScheme.onSurfaceVariant
-    
-    // Use centralized AdManager to create and manage banners
-    val adView = remember { 
+
+    val adView = remember {
         AdManager.createAdaptiveBanner(
             context,
             onLoaded = { isAdLoaded = true },
             onFailed = { isAdLoaded = false }
-        ) 
+        )
     } ?: return
 
+    val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    DisposableEffect(adView, lifecycleOwner) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            when (event) {
+                androidx.lifecycle.Lifecycle.Event.ON_PAUSE -> adView.pause()
+                androidx.lifecycle.Lifecycle.Event.ON_RESUME -> adView.resume()
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            AdManager.destroyBanner(adView)
+        }
+    }
+
     if (!isAdLoaded) {
-        // Return 0-height box while loading to keep button at bottom
-        Box(modifier = Modifier.height(0.dp).fillMaxWidth())
+        // Reserve standard anchored banner slot height to prevent layout shift when loaded
+        Box(modifier = Modifier.height(50.dp).fillMaxWidth())
         return
     }
 
-    DisposableEffect(adView) {
-        onDispose { AdManager.destroyBanner(adView) }
-    }
-
-    // Render the native AdView with a clear, visible "Advertisement" label
-    // above it so creatives cannot be mistaken for system UI or dialogs.
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -4869,14 +5418,24 @@ fun NativeAdListRow(
     val isPremium by BillingManager.isPremium.collectAsState()
     val isMobileAdsReady by AdManager.isMobileAdsReady.collectAsState()
     val nativeAdsAllowed by AdManager.nativeAdsAllowed.collectAsState()
+    val canRequestAds by AdManager.canRequestAds.collectAsState()
 
-    if (isPremium || !nativeAdsAllowed) return
+    if (isPremium || !nativeAdsAllowed || !canRequestAds) return
 
     var nativeAd by remember(slotKey) { mutableStateOf<NativeAd?>(null) }
+    var boundAdView by remember(slotKey) { mutableStateOf<NativeAdView?>(null) }
 
-    LaunchedEffect(slotKey, isMobileAdsReady, nativeAdsAllowed, isPremium) {
-        if (!isPremium && nativeAdsAllowed && isMobileAdsReady) {
-            AdManager.getOrLoadNativeAd(slotKey) { loaded ->
+    DisposableEffect(slotKey) {
+        onDispose {
+            AdManager.releaseNativeAd(slotKey)
+            boundAdView?.destroy()
+            boundAdView = null
+        }
+    }
+
+    LaunchedEffect(slotKey, isMobileAdsReady, nativeAdsAllowed, canRequestAds, isPremium) {
+        if (!isPremium && nativeAdsAllowed && canRequestAds && isMobileAdsReady) {
+            AdManager.acquireNativeAd(slotKey) { loaded ->
                 nativeAd = loaded
                 if (loaded != null && nextSlotKey != null) {
                     AdManager.preloadNativeAd(nextSlotKey)
@@ -4893,7 +5452,8 @@ fun NativeAdListRow(
     val strokeArgb = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.1f).toArgb()
     val headlineArgb = MaterialTheme.colorScheme.onSurface.toArgb()
     val bodyArgb = MaterialTheme.colorScheme.onSurfaceVariant.toArgb()
-    val emeraldArgb = EmeraldGreen.toArgb()
+    val primaryArgb = MaterialTheme.colorScheme.primary.toArgb()
+    val onPrimaryArgb = MaterialTheme.colorScheme.onPrimary.toArgb()
     val attributionBgArgb = Color(0xFFF59E0B).toArgb()
 
     AndroidView(
@@ -4906,9 +5466,9 @@ fun NativeAdListRow(
                 android.widget.FrameLayout(ctx),
                 false
             ) as NativeAdView
-            adView.layoutParams = android.view.ViewGroup.LayoutParams(
-                android.view.ViewGroup.LayoutParams.MATCH_PARENT,
-                android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+            adView.layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
             )
             val iconView = adView.findViewById<ImageView>(R.id.ad_app_icon)
             iconView.clipToOutline = true
@@ -4920,6 +5480,7 @@ fun NativeAdListRow(
                     }
                 }
             }
+            boundAdView = adView
             adView
         },
         update = { adView ->
@@ -4948,9 +5509,9 @@ fun NativeAdListRow(
             val ctaView = adView.findViewById<TextView>(R.id.ad_call_to_action)
             ctaView.background = GradientDrawable().apply {
                 cornerRadius = 8f * density
-                setColor(emeraldArgb)
+                setColor(primaryArgb)
             }
-            ctaView.setTextColor(android.graphics.Color.WHITE)
+            ctaView.setTextColor(onPrimaryArgb)
 
             if (adView.tag !== ad) {
                 val iconView = adView.findViewById<ImageView>(R.id.ad_app_icon)
@@ -4959,9 +5520,9 @@ fun NativeAdListRow(
                 headlineView.text = ad.headline ?: ""
                 adView.headlineView = headlineView
 
-                val secondaryText = ad.body ?: ad.advertiser ?: ad.store
-                if (!secondaryText.isNullOrBlank()) {
-                    bodyView.text = secondaryText
+                val bodyText = ad.body
+                if (!bodyText.isNullOrBlank()) {
+                    bodyView.text = bodyText
                     bodyView.visibility = View.VISIBLE
                     adView.bodyView = bodyView
                 } else {
@@ -4969,7 +5530,7 @@ fun NativeAdListRow(
                     adView.bodyView = null
                 }
 
-                val iconDrawable = ad.icon?.drawable ?: ad.images.firstOrNull()?.drawable
+                val iconDrawable = ad.icon?.drawable
                 if (iconDrawable != null) {
                     iconView.setImageDrawable(iconDrawable)
                     iconView.visibility = View.VISIBLE
@@ -5002,8 +5563,6 @@ fun NativeAdListRow(
 fun CleanFinishedScreen(onDone: () -> Unit) {
     val configuration = LocalConfiguration.current
     val isLandscape = configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE
-    val context = LocalContext.current
-    val activity = remember(context) { context.findActivity() as? MainActivity }
 
     Box(modifier = Modifier.fillMaxSize()) {
         if (isLandscape) {
@@ -5015,7 +5574,6 @@ fun CleanFinishedScreen(onDone: () -> Unit) {
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(24.dp)
             ) {
-                // Left Column: Icon
                 Column(
                     modifier = Modifier.weight(0.35f),
                     horizontalAlignment = Alignment.CenterHorizontally
@@ -5024,7 +5582,6 @@ fun CleanFinishedScreen(onDone: () -> Unit) {
                         Icon(Icons.Default.CheckCircle, null, Modifier.padding(16.dp), tint = LogoPurple)
                     }
                 }
-                // Right Column: Text + Button
                 Column(
                     modifier = Modifier.weight(0.65f),
                     verticalArrangement = Arrangement.Center
@@ -5035,12 +5592,12 @@ fun CleanFinishedScreen(onDone: () -> Unit) {
                         Text(stringResource(R.string.status_complete), fontSize = 24.sp, fontWeight = FontWeight.Black, color = EmeraldGreen)
                     }
                     Text(stringResource(R.string.device_optimized), color = Color.Gray, style = MaterialTheme.typography.bodySmall)
-                    
+
                     Spacer(modifier = Modifier.height(16.dp))
                     Button(
-                        onClick = onDone, 
+                        onClick = onDone,
                         modifier = Modifier.fillMaxWidth().height(50.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = LogoPurple),
+                        colors = ButtonDefaults.buttonColors(containerColor = LogoPurple, contentColor = Color.White),
                         shape = RoundedCornerShape(16.dp)
                     ) {
                         Text(stringResource(R.string.action_done), fontWeight = FontWeight.Black, fontSize = 16.sp)
@@ -5048,37 +5605,42 @@ fun CleanFinishedScreen(onDone: () -> Unit) {
                 }
             }
         } else {
-            // ── PORTRAIT LAYOUT (Existing) ────────────────────────────────────────
-            Column(
-                modifier = Modifier
-                    .align(Alignment.Center)
-                    .padding(32.dp),
-                horizontalAlignment = Alignment.CenterHorizontally
-            ) {
-                Surface(shape = CircleShape, color = EmeraldGreen.copy(alpha = 0.1f), modifier = Modifier.size(140.dp)) {
-                    Icon(Icons.Default.CheckCircle, null, Modifier.padding(28.dp), tint = LogoPurple)
-                }
-                Spacer(modifier = Modifier.height(32.dp))
-                Row {
-                    Text(stringResource(R.string.title_surgery), style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Black, color = LogoPurple)
-                    Text(stringResource(R.string.status_complete), style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Black, color = EmeraldGreen)
-                }
-                Text(stringResource(R.string.device_optimized), textAlign = TextAlign.Center, color = Color.Gray, fontWeight = FontWeight.Medium)
-                
-                Spacer(modifier = Modifier.height(48.dp))
-                Button(
-                    onClick = onDone, 
-                    modifier = Modifier.fillMaxWidth().height(60.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = LogoPurple),
-                    shape = RoundedCornerShape(20.dp),
-                    elevation = ButtonDefaults.buttonElevation(defaultElevation = 6.dp)
+            // ── PORTRAIT LAYOUT (Scrollable so small screens never clip) ──────────
+            Column(modifier = Modifier.fillMaxSize()) {
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState()),
+                    contentAlignment = Alignment.Center
                 ) {
-                    Text(stringResource(R.string.action_done), fontWeight = FontWeight.Black, fontSize = 18.sp, letterSpacing = 2.sp)
-                }
-            }
+                    Column(
+                        modifier = Modifier.padding(32.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        Surface(shape = CircleShape, color = EmeraldGreen.copy(alpha = 0.1f), modifier = Modifier.size(140.dp)) {
+                            Icon(Icons.Default.CheckCircle, null, Modifier.padding(28.dp), tint = LogoPurple)
+                        }
+                        Spacer(modifier = Modifier.height(32.dp))
+                        Row {
+                            Text(stringResource(R.string.title_surgery), style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Black, color = LogoPurple)
+                            Text(stringResource(R.string.status_complete), style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Black, color = EmeraldGreen)
+                        }
+                        Text(stringResource(R.string.device_optimized), textAlign = TextAlign.Center, color = Color.Gray, fontWeight = FontWeight.Medium)
 
-            // Banner ad anchored to absolute bottom (Portrait only)
-            Box(modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth()) {
+                        Spacer(modifier = Modifier.height(48.dp))
+                        Button(
+                            onClick = onDone,
+                            modifier = Modifier.fillMaxWidth().height(60.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = LogoPurple, contentColor = Color.White),
+                            shape = RoundedCornerShape(20.dp),
+                            elevation = ButtonDefaults.buttonElevation(defaultElevation = 6.dp)
+                        ) {
+                            Text(stringResource(R.string.action_done), fontWeight = FontWeight.Black, fontSize = 18.sp, letterSpacing = 2.sp)
+                        }
+                    }
+                }
+
                 BannerAdView()
             }
         }
@@ -5087,43 +5649,89 @@ fun CleanFinishedScreen(onDone: () -> Unit) {
 
 @Composable
 fun SettingsScreen(
-    viewModel: AppViewModel, 
+    viewModel: AppViewModel,
     ratingManager: RatingManager,
     onShowPaywall: () -> Unit
 ) {
     val isPremium by BillingManager.isPremium.collectAsState()
+    val activeSubSku by BillingManager.activeSubscriptionProductId.collectAsState()
+    val isRestoring by BillingManager.isRestoring.collectAsState()
+    val restoreResult by BillingManager.restoreResult.collectAsState()
+    val privacyOptionsRequired by AdManager.privacyOptionsRequired.collectAsState()
     val context = LocalContext.current
+    val coroutineScope = rememberCoroutineScope()
     val scanOnLaunch by viewModel.scanOnLaunch.collectAsState()
     val storageThreshold by viewModel.storageThreshold.collectAsState()
+    val dividerColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f)
 
-    // Permission state — re-checked on every resume so granting in system settings reflects immediately
+    var showUsageDisclosure by rememberSaveable { mutableStateOf(false) }
+    var showStorageDisclosure by rememberSaveable { mutableStateOf(false) }
+
+    LaunchedEffect(restoreResult) {
+        restoreResult?.let { msg ->
+            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+            BillingManager.clearRestoreResult()
+        }
+    }
+
     fun checkNotifAccess() = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
         context.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) ==
-            android.content.pm.PackageManager.PERMISSION_GRANTED
+            PackageManager.PERMISSION_GRANTED
     } else true
 
-    var hasUsageAccess by remember { mutableStateOf(viewModel.hasUsageAccess()) }
+    var hasUsageAccess by remember { mutableStateOf(false) }
     var hasFileAccess by remember { mutableStateOf(viewModel.hasAllFilesAccess()) }
     var hasNotificationAccess by remember { mutableStateOf(checkNotifAccess()) }
 
-    // Re-check permissions whenever the user returns to the app (e.g. from system settings)
     val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
-        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
-            if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
-                hasUsageAccess = viewModel.hasUsageAccess()
+        fun refreshPermissions() {
+            coroutineScope.launch {
+                hasUsageAccess = withContext(Dispatchers.IO) { viewModel.hasUsageAccess() }
                 hasFileAccess = viewModel.hasAllFilesAccess()
                 hasNotificationAccess = checkNotifAccess()
             }
         }
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
+                refreshPermissions()
+            }
+        }
+        refreshPermissions()
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    var bannerHeightPx by remember { mutableIntStateOf(0) }
+    val density = androidx.compose.ui.platform.LocalDensity.current
+    val bannerHeightDp = with(density) { bannerHeightPx.toDp() }
+    val bottomPadding = if (isPremium) 32.dp else (bannerHeightDp + 32.dp).coerceAtLeast(96.dp)
+
+    fun openExternalUrl(url: String) {
+        AdManager.suppressNextAppOpenOnResume()
+        try {
+            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+        } catch (_: ActivityNotFoundException) {
+            Toast.makeText(context, "No browser available", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    fun openAppNotificationSettings() {
+        AdManager.suppressNextAppOpenOnResume()
+        val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+            putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+        }
+        try {
+            context.startActivity(intent)
+        } catch (_: ActivityNotFoundException) {
+            Toast.makeText(context, "Unable to open notification settings", Toast.LENGTH_SHORT).show()
+        }
     }
 
     Box(modifier = Modifier.fillMaxSize()) {
         LazyColumn(
             modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp),
-            contentPadding = PaddingValues(top = 16.dp, bottom = 80.dp),
+            contentPadding = PaddingValues(top = 16.dp, bottom = bottomPadding),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
         item {
@@ -5266,13 +5874,9 @@ fun SettingsScreen(
                         Spacer(modifier = Modifier.height(12.dp))
                         OutlinedButton(
                             onClick = {
-                                try {
-                                    val intent = Intent(
-                                        Intent.ACTION_VIEW,
-                                        Uri.parse("https://play.google.com/store/account/subscriptions?package=${context.packageName}")
-                                    )
-                                    context.startActivity(intent)
-                                } catch (_: Exception) {}
+                                val baseUrl = "https://play.google.com/store/account/subscriptions?package=${context.packageName}"
+                                val url = if (!activeSubSku.isNullOrBlank()) "$baseUrl&sku=$activeSubSku" else baseUrl
+                                openExternalUrl(url)
                             },
                             shape = RoundedCornerShape(12.dp),
                             border = BorderStroke(1.dp, EmeraldGreen.copy(alpha = 0.5f)),
@@ -5291,76 +5895,109 @@ fun SettingsScreen(
                     label = stringResource(R.string.item_usage_intelligence),
                     desc = stringResource(R.string.desc_usage_intelligence),
                     isGranted = hasUsageAccess,
-                    onClick = {
-                        try {
-                            context.startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS))
-                        } catch (e: Exception) {
-                            context.startActivity(Intent(Settings.ACTION_SETTINGS))
-                        }
-                    }
+                    onClick = { showUsageDisclosure = true }
                 )
-                HorizontalDivider(color = Color.White.copy(alpha = 0.05f))
+                HorizontalDivider(color = dividerColor)
+                val legacyStoragePermLauncher = rememberLauncherForActivityResult(
+                    ActivityResultContracts.RequestMultiplePermissions()
+                ) {
+                    hasFileAccess = viewModel.hasAllFilesAccess()
+                }
                 PermissionHubItem(
                     label = stringResource(R.string.item_surgical_storage),
                     desc = stringResource(R.string.desc_surgical_storage),
                     isGranted = hasFileAccess,
-                    onClick = {
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                            try {
-                                val intent = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION)
-                                intent.data = Uri.parse("package:${context.packageName}")
-                                context.startActivity(intent)
-                            } catch (e: Exception) {
-                                context.startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
+                    onClick = { showStorageDisclosure = true }
+                )
+                if (showStorageDisclosure) {
+                    AlertDialog(
+                        onDismissRequest = { showStorageDisclosure = false },
+                        containerColor = MaterialTheme.colorScheme.surface,
+                        title = {
+                            Text(
+                                text = stringResource(R.string.disclosure_storage_title),
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        },
+                        text = {
+                            Text(
+                                text = stringResource(R.string.disclosure_storage_message),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        },
+                        confirmButton = {
+                            Button(
+                                onClick = {
+                                    showStorageDisclosure = false
+                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                                        AdManager.suppressNextAppOpenOnResume()
+                                        try {
+                                            val intent = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION).apply {
+                                                data = Uri.parse("package:${context.packageName}")
+                                            }
+                                            context.startActivity(intent)
+                                        } catch (_: Exception) {
+                                            try {
+                                                context.startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
+                                            } catch (_: ActivityNotFoundException) {
+                                                Toast.makeText(context, "Unable to open storage settings", Toast.LENGTH_SHORT).show()
+                                            }
+                                        }
+                                    } else {
+                                        val perms = if (Build.VERSION.SDK_INT == Build.VERSION_CODES.Q) {
+                                            arrayOf(android.Manifest.permission.READ_EXTERNAL_STORAGE)
+                                        } else {
+                                            arrayOf(
+                                                android.Manifest.permission.READ_EXTERNAL_STORAGE,
+                                                android.Manifest.permission.WRITE_EXTERNAL_STORAGE
+                                            )
+                                        }
+                                        legacyStoragePermLauncher.launch(perms)
+                                    }
+                                },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = MaterialTheme.colorScheme.primary,
+                                    contentColor = MaterialTheme.colorScheme.onPrimary
+                                )
+                            ) {
+                                Text(stringResource(R.string.disclosure_action_continue), fontWeight = FontWeight.Bold)
+                            }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = { showStorageDisclosure = false }) {
+                                Text(stringResource(R.string.action_cancel), color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
                         }
-                    }
-                )
-                HorizontalDivider(color = Color.White.copy(alpha = 0.05f))
+                    )
+                }
+                HorizontalDivider(color = dividerColor)
                 val notifHubLauncher = rememberLauncherForActivityResult(
                     ActivityResultContracts.RequestPermission()
-                ) { granted ->
-                    // Mark that we have asked at least once (to detect permanent denial later)
-                    context.getSharedPreferences("surgical_uninstaller_prefs", android.content.Context.MODE_PRIVATE)
+                ) { _ ->
+                    context.getSharedPreferences("surgical_uninstaller_prefs", Context.MODE_PRIVATE)
                         .edit().putBoolean("notif_perm_asked", true).apply()
+                    hasNotificationAccess = checkNotifAccess()
                 }
                 PermissionHubItem(
                     label = stringResource(R.string.item_push_notif),
                     desc = stringResource(R.string.desc_push_notif),
                     isGranted = hasNotificationAccess,
                     onClick = {
-                        // Helper: open app notification settings (always works, even when permanently denied)
-                        fun openNotifSettings() {
-                            val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
-                                putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
-                            }
-                            context.startActivity(intent)
-                        }
-
                         if (!hasNotificationAccess && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                            val hasAsked = context.getSharedPreferences("surgical_uninstaller_prefs", android.content.Context.MODE_PRIVATE)
+                            val hasAsked = context.getSharedPreferences("surgical_uninstaller_prefs", Context.MODE_PRIVATE)
                                 .getBoolean("notif_perm_asked", false)
-                            val canShowRationale = (context as? android.app.Activity)
+                            val canShowRationale = context.findActivity()
                                 ?.shouldShowRequestPermissionRationale(android.Manifest.permission.POST_NOTIFICATIONS)
                                 ?: false
 
                             when {
-                                // Never asked yet → show the permission dialog
                                 !hasAsked -> notifHubLauncher.launch(android.Manifest.permission.POST_NOTIFICATIONS)
-                                // Denied once (not permanent) → show dialog again
                                 canShowRationale -> notifHubLauncher.launch(android.Manifest.permission.POST_NOTIFICATIONS)
-                                // Permanently denied → must go to system settings
-                                else -> openNotifSettings()
+                                else -> openAppNotificationSettings()
                             }
                         } else {
-                            // Granted or pre-Android 13 → open notification channel settings
-                            fun openNotifSettings2() {
-                                val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
-                                    putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
-                                }
-                                context.startActivity(intent)
-                            }
-                            openNotifSettings2()
+                            openAppNotificationSettings()
                         }
                     }
                 )
@@ -5374,32 +6011,8 @@ fun SettingsScreen(
                     checked = scanOnLaunch,
                     onCheckedChange = { viewModel.toggleScanOnLaunch(it) }
                 )
-                HorizontalDivider(color = Color.White.copy(alpha = 0.05f))
-                // APK extraction path — folder picker + manual edit fallback
+                HorizontalDivider(color = dividerColor)
                 val extractionPath by viewModel.extractionPath.collectAsState()
-                var pathEditValue by remember(extractionPath) { mutableStateOf(extractionPath) }
-                var isEditing by remember { mutableStateOf(false) }
-
-                // Folder picker launcher
-                val folderPickerLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
-                    contract = androidx.activity.result.contract.ActivityResultContracts.OpenDocumentTree()
-                ) { uri ->
-                    if (uri != null) {
-                        val docId = android.provider.DocumentsContract.getTreeDocumentId(uri)
-                        val parts = docId.split(":")
-                        val realPath = when {
-                            parts[0].equals("primary", ignoreCase = true) ->
-                                "${Environment.getExternalStorageDirectory().absolutePath}/${parts.getOrElse(1) { "" }}"
-                            parts[0].equals("home", ignoreCase = true) ->
-                                "${Environment.getExternalStorageDirectory().absolutePath}/Documents/${parts.getOrElse(1) { "" }}"
-                            else ->
-                                "/storage/${parts[0]}/${parts.getOrElse(1) { "" }}"
-                        }.trimEnd('/')
-                        pathEditValue = realPath
-                        viewModel.updateExtractionPath(realPath)
-                        isEditing = false
-                    }
-                }
 
                 Column(Modifier.padding(horizontal = 18.dp, vertical = 12.dp)) {
                     Row(
@@ -5457,23 +6070,17 @@ fun SettingsScreen(
                         fontStyle = FontStyle.Italic
                     )
                 }
-                HorizontalDivider(color = Color.White.copy(alpha = 0.05f))
-                // Storage Alert Notifications — belongs here next to the threshold setting
+                HorizontalDivider(color = dividerColor)
                 val storageAlertsEnabled by viewModel.storageAlertsEnabled.collectAsState()
                 val notifToggleLauncher = rememberLauncherForActivityResult(
                     ActivityResultContracts.RequestPermission()
                 ) { granted ->
-                    // Mark asked; if granted enable alert, if denied open notification settings
-                    context.getSharedPreferences("surgical_uninstaller_prefs", android.content.Context.MODE_PRIVATE)
+                    context.getSharedPreferences("surgical_uninstaller_prefs", Context.MODE_PRIVATE)
                         .edit().putBoolean("notif_perm_asked", true).apply()
                     if (granted) {
                         viewModel.toggleStorageAlerts(true)
                     } else {
-                        // Dialog was shown but user denied → open settings so they know where to enable it
-                        val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
-                            putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
-                        }
-                        context.startActivity(intent)
+                        openAppNotificationSettings()
                     }
                 }
                 SettingsToggle(
@@ -5482,24 +6089,17 @@ fun SettingsScreen(
                     onCheckedChange = { enabled ->
                         if (enabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                             val isGranted = context.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) ==
-                                android.content.pm.PackageManager.PERMISSION_GRANTED
+                                PackageManager.PERMISSION_GRANTED
                             if (!isGranted) {
-                                val hasAsked = context.getSharedPreferences("surgical_uninstaller_prefs", android.content.Context.MODE_PRIVATE)
+                                val hasAsked = context.getSharedPreferences("surgical_uninstaller_prefs", Context.MODE_PRIVATE)
                                     .getBoolean("notif_perm_asked", false)
-                                val canShowRationale = (context as? android.app.Activity)
+                                val canShowRationale = context.findActivity()
                                     ?.shouldShowRequestPermissionRationale(android.Manifest.permission.POST_NOTIFICATIONS)
                                     ?: false
                                 when {
-                                    // Never asked or denied-once → show dialog
                                     !hasAsked || canShowRationale ->
                                         notifToggleLauncher.launch(android.Manifest.permission.POST_NOTIFICATIONS)
-                                    // Permanently denied → open settings
-                                    else -> {
-                                        val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
-                                            putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
-                                        }
-                                        context.startActivity(intent)
-                                    }
+                                    else -> openAppNotificationSettings()
                                 }
                                 return@SettingsToggle
                             }
@@ -5510,66 +6110,95 @@ fun SettingsScreen(
             }
         }
 
-        item { 
+        item {
             SettingsGroup(stringResource(R.string.group_support)) {
                 SettingsItem(
                     icon = Icons.AutoMirrored.Filled.List,
                     label = stringResource(R.string.item_more_apps),
                     onClick = {
-                        val intent = Intent(Intent.ACTION_VIEW, Uri.parse("https://play.google.com/store/apps/developer?id=ZeeTech+Solutions+Pvt.+Ltd.&hl=en"))
-                        try {
-                            context.startActivity(intent)
-                        } catch (e: Exception) {}
+                        openExternalUrl("https://play.google.com/store/apps/developer?id=ZeeTech+Solutions+Pvt.+Ltd.&hl=en")
                     }
                 )
-                HorizontalDivider(color = Color.White.copy(alpha = 0.05f))
+                HorizontalDivider(color = dividerColor)
                 SettingsItem(
                     icon = Icons.Default.Star,
                     label = stringResource(R.string.item_rate),
                     onClick = {
-                        val activity = context.findActivity() as? Activity ?: return@SettingsItem
+                        val activity = context.findActivity() ?: return@SettingsItem
                         ratingManager.launchStore(activity, forceStore = true)
                     }
                 )
-                HorizontalDivider(color = Color.White.copy(alpha = 0.05f))
+                HorizontalDivider(color = dividerColor)
                 SettingsItem(
                     icon = Icons.Default.Email,
                     label = stringResource(R.string.item_feedback),
                     onClick = {
+                        AdManager.suppressNextAppOpenOnResume()
                         val intent = Intent(Intent.ACTION_SENDTO).apply {
                             data = Uri.parse("mailto:muzeeali8@gmail.com")
                             putExtra(Intent.EXTRA_SUBJECT, "Fix Pro App Feedback")
                         }
                         try {
                             context.startActivity(intent)
-                        } catch (e: Exception) {}
+                        } catch (_: ActivityNotFoundException) {
+                            Toast.makeText(context, "No email app found", Toast.LENGTH_SHORT).show()
+                        }
                     }
                 )
-                HorizontalDivider(color = Color.White.copy(alpha = 0.05f))
+                HorizontalDivider(color = dividerColor)
                 SettingsItem(
                     icon = Icons.Default.Share,
                     label = stringResource(R.string.item_share),
                     onClick = {
+                        AdManager.suppressNextAppOpenOnResume()
                         val shareIntent = Intent(Intent.ACTION_SEND).apply {
                             type = "text/plain"
                             val contextPackage = context.packageName
                             putExtra(Intent.EXTRA_TEXT, context.getString(R.string.share_app_text, contextPackage))
                         }
-                        context.startActivity(Intent.createChooser(shareIntent, context.getString(R.string.item_share)))
+                        try {
+                            context.startActivity(Intent.createChooser(shareIntent, context.getString(R.string.item_share)))
+                        } catch (_: ActivityNotFoundException) {
+                            Toast.makeText(context, "No app available to share", Toast.LENGTH_SHORT).show()
+                        }
                     }
                 )
             }
         }
 
         item {
+            val privacyPolicyUrl = stringResource(R.string.privacy_policy_url)
+            val termsOfServiceUrl = stringResource(R.string.terms_of_service_url)
             SettingsGroup(stringResource(R.string.group_legal)) {
+                SettingsItem(
+                    icon = Icons.Default.Refresh,
+                    label = if (isRestoring) "${stringResource(R.string.paywall_action_restore)}..." else stringResource(R.string.paywall_action_restore),
+                    onClick = { if (!isRestoring) BillingManager.restorePurchases() }
+                )
+                if (privacyOptionsRequired) {
+                    HorizontalDivider(color = dividerColor)
+                    PermissionHubItem(
+                        label = stringResource(R.string.item_privacy_options),
+                        desc = stringResource(R.string.desc_privacy_options),
+                        isGranted = true,
+                        onClick = {
+                            context.findActivity()?.let { act ->
+                                AdManager.showPrivacyOptionsForm(act)
+                            }
+                        }
+                    )
+                }
+                HorizontalDivider(color = dividerColor)
                 SettingsItem(
                     painter = painterResource(id = R.drawable.ic_privacy_tip),
                     label = stringResource(R.string.item_privacy),
-                    onClick = {
-                        val intent = Intent(Intent.ACTION_VIEW, Uri.parse("https://zeetechsolutionspvt.blogspot.com/2026/02/uninstaller.html"))
-                        context.startActivity(intent)
-                    }
+                    onClick = { openExternalUrl(privacyPolicyUrl) }
+                )
+                HorizontalDivider(color = dividerColor)
+                SettingsItem(
+                    icon = Icons.Default.Info,
+                    label = stringResource(R.string.item_terms),
+                    onClick = { openExternalUrl(termsOfServiceUrl) }
                 )
             }
         }
@@ -5577,12 +6206,61 @@ fun SettingsScreen(
             Spacer(modifier = Modifier.height(32.dp))
         }
     }
-    
+
+    if (showUsageDisclosure) {
+        AlertDialog(
+            onDismissRequest = { showUsageDisclosure = false },
+            containerColor = MaterialTheme.colorScheme.surface,
+            title = {
+                Text(
+                    text = stringResource(R.string.disclosure_usage_title),
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+            },
+            text = {
+                Text(
+                    text = stringResource(R.string.disclosure_usage_message),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showUsageDisclosure = false
+                        AdManager.suppressNextAppOpenOnResume()
+                        try {
+                            context.startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS))
+                        } catch (_: ActivityNotFoundException) {
+                            try {
+                                context.startActivity(Intent(Settings.ACTION_SETTINGS))
+                            } catch (_: ActivityNotFoundException) {
+                                Toast.makeText(context, "Unable to open settings", Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.primary,
+                        contentColor = MaterialTheme.colorScheme.onPrimary
+                    )
+                ) {
+                    Text(stringResource(R.string.disclosure_action_continue), fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showUsageDisclosure = false }) {
+                    Text(stringResource(R.string.action_cancel), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+        )
+    }
+
     // Banner Ad at absolute bottom
     Box(
         modifier = Modifier
             .align(Alignment.BottomCenter)
             .fillMaxWidth()
+            .onSizeChanged { bannerHeightPx = it.height }
     ) {
         BannerAdView()
     }
@@ -5597,7 +6275,7 @@ fun SettingsGroup(title: String, content: @Composable ColumnScope.() -> Unit) {
             color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.2f),
             shape = RoundedCornerShape(20.dp),
             modifier = Modifier.fillMaxWidth(),
-            border = androidx.compose.foundation.BorderStroke(1.dp, Color.White.copy(alpha = 0.05f))
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
         ) {
             Column(content = content)
         }
@@ -5692,7 +6370,12 @@ fun HistoryScreen(
     onBack: () -> Unit
 ) {
     val context = LocalContext.current
+    val isPremium by BillingManager.isPremium.collectAsState()
     var showConfirmDialog by remember { mutableStateOf(false) }
+    var bannerHeightPx by remember { mutableIntStateOf(0) }
+    val density = androidx.compose.ui.platform.LocalDensity.current
+    val bannerHeightDp = with(density) { bannerHeightPx.toDp() }
+    val bottomPadding = if (isPremium) 24.dp else (bannerHeightDp + 24.dp).coerceAtLeast(80.dp)
 
     // Confirmation dialog
     if (showConfirmDialog) {
@@ -5744,7 +6427,7 @@ fun HistoryScreen(
         } else {
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 80.dp),
+                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = bottomPadding),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 item {
@@ -5762,23 +6445,29 @@ fun HistoryScreen(
                         record = record,
                         isIconCached = cachedIcons.contains(record.packageName)
                     ) {
+                        AdManager.suppressNextAppOpenOnResume()
                         try {
                             val intent = Intent(Intent.ACTION_VIEW, Uri.parse("market://details?id=${record.packageName}"))
                             context.startActivity(intent)
-                        } catch (e: Exception) {
-                            val intent = Intent(Intent.ACTION_VIEW, Uri.parse("https://play.google.com/store/apps/details?id=${record.packageName}"))
-                            context.startActivity(intent)
+                        } catch (_: ActivityNotFoundException) {
+                            try {
+                                val intent = Intent(Intent.ACTION_VIEW, Uri.parse("https://play.google.com/store/apps/details?id=${record.packageName}"))
+                                context.startActivity(intent)
+                            } catch (_: ActivityNotFoundException) {
+                                Toast.makeText(context, "Unable to open Play Store", Toast.LENGTH_SHORT).show()
+                            }
                         }
                     }
                 }
             }
         }
-        
+
         // Banner Ad at absolute bottom
         Box(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
+                .onSizeChanged { bannerHeightPx = it.height }
         ) {
             BannerAdView()
         }
@@ -5829,7 +6518,7 @@ fun RatingAvailableDialog(
 ) {
     AlertDialog(
         onDismissRequest = onDismiss,
-        containerColor = Charcoal,
+        containerColor = MaterialTheme.colorScheme.surface,
         shape = RoundedCornerShape(28.dp),
         icon = {
             Box(
@@ -5849,7 +6538,7 @@ fun RatingAvailableDialog(
         title = {
             Text(
                 text = stringResource(R.string.rating_title),
-                color = Color.White,
+                color = MaterialTheme.colorScheme.onSurface,
                 fontSize = 20.sp,
                 fontWeight = FontWeight.Bold,
                 textAlign = TextAlign.Center,
@@ -5858,7 +6547,7 @@ fun RatingAvailableDialog(
         },
         text = {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                coil.compose.AsyncImage(
+                AsyncImage(
                     model = R.mipmap.ic_launcher_foreground,
                     contentDescription = null,
                     modifier = Modifier
@@ -5868,15 +6557,15 @@ fun RatingAvailableDialog(
                 Spacer(modifier = Modifier.height(16.dp))
                 Text(
                     text = stringResource(R.string.rating_message),
-                    color = Color.White.copy(alpha = 0.7f),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                     fontSize = 14.sp,
                     textAlign = TextAlign.Center,
                     lineHeight = 20.sp
                 )
                 Spacer(modifier = Modifier.height(8.dp))
                 Row(
-                   modifier = Modifier.fillMaxWidth(),
-                   horizontalArrangement = Arrangement.Center
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.Center
                 ) {
                     repeat(5) {
                         Icon(
@@ -5892,11 +6581,14 @@ fun RatingAvailableDialog(
         confirmButton = {
             Button(
                 onClick = onRateNow,
-                colors = ButtonDefaults.buttonColors(containerColor = EmeraldGreen),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = MaterialTheme.colorScheme.primary,
+                    contentColor = MaterialTheme.colorScheme.onPrimary
+                ),
                 modifier = Modifier.fillMaxWidth().height(48.dp),
                 shape = RoundedCornerShape(12.dp)
             ) {
-                Text(stringResource(R.string.item_rate).uppercase(), color = Color.White, fontWeight = FontWeight.Bold)
+                Text(stringResource(R.string.item_rate).uppercase(), fontWeight = FontWeight.Bold)
             }
         },
         dismissButton = {
@@ -5904,7 +6596,7 @@ fun RatingAvailableDialog(
                 onClick = onDismiss,
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Text(stringResource(R.string.action_later), color = Color.White.copy(alpha = 0.5f))
+                Text(stringResource(R.string.action_later), color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         },
         properties = DialogProperties(usePlatformDefaultWidth = false),
