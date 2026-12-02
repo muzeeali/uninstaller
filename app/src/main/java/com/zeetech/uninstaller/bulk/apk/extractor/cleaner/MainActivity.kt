@@ -1253,8 +1253,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                         .groupBy({ it.first }, { it.second })
                     fullGroups.values.filter { it.size > 1 }.forEach { duplicatesList ->
                         val sorted = duplicatesList.map { it to it.lastModified() }.sortedBy { it.second }
-                        val dupFiles = sorted.mapIndexed { index, (file, modTime) ->
-                            DuplicateFile(file = file, size = fileSize, lastModified = modTime, isSelected = (index > 0))
+                        val dupFiles = sorted.map { (file, modTime) ->
+                            DuplicateFile(file = file, size = fileSize, lastModified = modTime, isSelected = false)
                         }
                         duplicateGroupsList.add(DuplicateGroup(files = dupFiles, fileSize = fileSize))
                     }
