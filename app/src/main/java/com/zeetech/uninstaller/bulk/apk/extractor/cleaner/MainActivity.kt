@@ -103,7 +103,19 @@ import java.io.FileOutputStream
 import com.google.android.gms.ads.AdRequest
 import com.google.android.gms.ads.AdSize
 import com.google.android.gms.ads.AdView
+import com.google.android.gms.ads.nativead.AdChoicesView
+import com.google.android.gms.ads.nativead.NativeAd
+import com.google.android.gms.ads.nativead.NativeAdView
+import android.graphics.Outline
+import android.graphics.drawable.GradientDrawable
+import android.view.LayoutInflater
+import android.view.View
 import android.view.ViewGroup
+import android.view.ViewOutlineProvider
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.TextView
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.foundation.BorderStroke
@@ -358,6 +370,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        AdManager.clearNativeAds()
         processLifecycleObserver?.let {
             ProcessLifecycleOwner.get().lifecycle.removeObserver(it)
             processLifecycleObserver = null
@@ -2706,6 +2719,12 @@ fun HomeScreen(
     var previousPage by remember { mutableIntStateOf(0) }
     val coroutineScope = rememberCoroutineScope()
     val isRewardedReady by AdManager.isRewardedReadyFlow.collectAsState()
+    val nativeAdsAllowed by AdManager.nativeAdsAllowed.collectAsState()
+    val showNativeAds = !isPremium && nativeAdsAllowed
+
+    LaunchedEffect(isPremium) {
+        if (isPremium) AdManager.clearNativeAds()
+    }
     
     LaunchedEffect(pagerState.currentPage) {
         if (pagerState.currentPage != previousPage) {
@@ -2977,23 +2996,34 @@ fun HomeScreen(
                         verticalArrangement = Arrangement.spacedBy(4.dp),
                         contentPadding = PaddingValues(bottom = 80.dp)
                     ) {
-                        items(pageApps, key = { it.packageName }) { app ->
-                            val isSelected = selectedApps.contains(app)
-                            AppRow(
-                                app = app,
-                                isIconCached = cachedIcons.contains(app.packageName),
-                                isSelected = isSelected,
-                                onToggle = {
-                                    if (isSelected) {
-                                        selectedApps.remove(app)
-                                        if (selectedApps.isEmpty()) onSelectionChanged(0)
-                                    } else {
-                                        selectedApps.add(app)
-                                        onSelectionChanged(selectedApps.size)
-                                    }
-                                },
-                                onMenuClick = { appActionToShow = app }
-                            )
+                        val chunks = pageApps.chunked(5)
+                        chunks.forEachIndexed { chunkIndex, chunk ->
+                            items(chunk, key = { it.packageName }) { app ->
+                                val isSelected = selectedApps.contains(app)
+                                AppRow(
+                                    app = app,
+                                    isIconCached = cachedIcons.contains(app.packageName),
+                                    isSelected = isSelected,
+                                    onToggle = {
+                                        if (isSelected) {
+                                            selectedApps.remove(app)
+                                            if (selectedApps.isEmpty()) onSelectionChanged(0)
+                                        } else {
+                                            selectedApps.add(app)
+                                            onSelectionChanged(selectedApps.size)
+                                        }
+                                    },
+                                    onMenuClick = { appActionToShow = app }
+                                )
+                            }
+                            if (showNativeAds && chunk.size == 5) {
+                                item(key = "native_ad_${page}_$chunkIndex") {
+                                    NativeAdListRow(
+                                        slotKey = "${page}_$chunkIndex",
+                                        nextSlotKey = "${page}_${chunkIndex + 1}"
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -4828,6 +4858,144 @@ fun BannerAdView() {
             factory = { _ -> adView }
         )
     }
+}
+
+// ─── Policy-Compliant Native Advanced Ad Row (matches AppRow list size) ─────
+@Composable
+fun NativeAdListRow(
+    slotKey: String,
+    nextSlotKey: String? = null
+) {
+    val isPremium by BillingManager.isPremium.collectAsState()
+    val isMobileAdsReady by AdManager.isMobileAdsReady.collectAsState()
+    val nativeAdsAllowed by AdManager.nativeAdsAllowed.collectAsState()
+
+    if (isPremium || !nativeAdsAllowed) return
+
+    var nativeAd by remember(slotKey) { mutableStateOf<NativeAd?>(null) }
+
+    LaunchedEffect(slotKey, isMobileAdsReady, nativeAdsAllowed, isPremium) {
+        if (!isPremium && nativeAdsAllowed && isMobileAdsReady) {
+            AdManager.getOrLoadNativeAd(slotKey) { loaded ->
+                nativeAd = loaded
+                if (loaded != null && nextSlotKey != null) {
+                    AdManager.preloadNativeAd(nextSlotKey)
+                }
+            }
+        } else {
+            nativeAd = null
+        }
+    }
+
+    val ad = nativeAd ?: return
+
+    val surfaceArgb = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.25f).toArgb()
+    val strokeArgb = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.1f).toArgb()
+    val headlineArgb = MaterialTheme.colorScheme.onSurface.toArgb()
+    val bodyArgb = MaterialTheme.colorScheme.onSurfaceVariant.toArgb()
+    val emeraldArgb = EmeraldGreen.toArgb()
+    val attributionBgArgb = Color(0xFFF59E0B).toArgb()
+
+    AndroidView(
+        modifier = Modifier
+            .fillMaxWidth()
+            .wrapContentHeight(),
+        factory = { ctx ->
+            val adView = LayoutInflater.from(ctx).inflate(
+                R.layout.native_ad_list_row,
+                android.widget.FrameLayout(ctx),
+                false
+            ) as NativeAdView
+            adView.layoutParams = android.view.ViewGroup.LayoutParams(
+                android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+            val iconView = adView.findViewById<ImageView>(R.id.ad_app_icon)
+            iconView.clipToOutline = true
+            iconView.outlineProvider = object : ViewOutlineProvider() {
+                override fun getOutline(view: View, outline: Outline) {
+                    if (view.width > 0 && view.height > 0) {
+                        val radius = 10f * view.resources.displayMetrics.density
+                        outline.setRoundRect(0, 0, view.width, view.height, radius)
+                    }
+                }
+            }
+            adView
+        },
+        update = { adView ->
+            val density = adView.resources.displayMetrics.density
+
+            val cardContainer = adView.findViewById<LinearLayout>(R.id.ad_card_container)
+            cardContainer.background = GradientDrawable().apply {
+                cornerRadius = 12f * density
+                setColor(surfaceArgb)
+                setStroke((1f * density).toInt().coerceAtLeast(1), strokeArgb)
+            }
+
+            val attributionView = adView.findViewById<TextView>(R.id.ad_attribution)
+            attributionView.background = GradientDrawable().apply {
+                cornerRadius = 4f * density
+                setColor(attributionBgArgb)
+            }
+            attributionView.setTextColor(android.graphics.Color.BLACK)
+
+            val headlineView = adView.findViewById<TextView>(R.id.ad_headline)
+            headlineView.setTextColor(headlineArgb)
+
+            val bodyView = adView.findViewById<TextView>(R.id.ad_body)
+            bodyView.setTextColor(bodyArgb)
+
+            val ctaView = adView.findViewById<TextView>(R.id.ad_call_to_action)
+            ctaView.background = GradientDrawable().apply {
+                cornerRadius = 8f * density
+                setColor(emeraldArgb)
+            }
+            ctaView.setTextColor(android.graphics.Color.WHITE)
+
+            if (adView.tag !== ad) {
+                val iconView = adView.findViewById<ImageView>(R.id.ad_app_icon)
+                val adChoicesView = adView.findViewById<AdChoicesView>(R.id.ad_choices)
+
+                headlineView.text = ad.headline ?: ""
+                adView.headlineView = headlineView
+
+                val secondaryText = ad.body ?: ad.advertiser ?: ad.store
+                if (!secondaryText.isNullOrBlank()) {
+                    bodyView.text = secondaryText
+                    bodyView.visibility = View.VISIBLE
+                    adView.bodyView = bodyView
+                } else {
+                    bodyView.visibility = View.GONE
+                    adView.bodyView = null
+                }
+
+                val iconDrawable = ad.icon?.drawable ?: ad.images.firstOrNull()?.drawable
+                if (iconDrawable != null) {
+                    iconView.setImageDrawable(iconDrawable)
+                    iconView.visibility = View.VISIBLE
+                    adView.iconView = iconView
+                } else {
+                    iconView.visibility = View.GONE
+                    adView.iconView = null
+                }
+
+                if (!ad.callToAction.isNullOrBlank()) {
+                    ctaView.text = ad.callToAction
+                    ctaView.visibility = View.VISIBLE
+                    adView.callToActionView = ctaView
+                } else {
+                    ctaView.visibility = View.GONE
+                    adView.callToActionView = null
+                }
+
+                adView.adChoicesView = adChoicesView
+                adView.setNativeAd(ad)
+                adView.tag = ad
+                adView.requestLayout()
+                adView.invalidate()
+            }
+        }
+    )
 }
 
 @Composable

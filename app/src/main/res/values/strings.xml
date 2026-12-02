@@ -151,4 +151,5 @@
     <string name="action_watch_ad_24h">Watch Ad (Free for 24h)</string>
     <string name="action_go_pro_unlimited">Go Pro (Ad-Free &amp; Unlimited)</string>
     <string name="action_not_now">Not Now</string>
+    <string name="ad_attribution_label">Ad</string>
 </resources>
