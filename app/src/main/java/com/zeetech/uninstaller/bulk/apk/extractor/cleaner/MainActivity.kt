@@ -118,6 +118,8 @@ class MainActivity : ComponentActivity() {
     private lateinit var viewModel: AppViewModel
     private var pendingHistoryApp: AppInfo? = null
     private var isAlwaysOnUninstall = false
+    private var pendingLaunchPaywall = false
+    private var processLifecycleObserver: DefaultLifecycleObserver? = null
     lateinit var updateManager: UpdateManager
     lateinit var ratingManager: RatingManager
     private var showRatingDialog by mutableStateOf(false)
@@ -172,6 +174,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         val splashScreen = installSplashScreen()
         super.onCreate(savedInstanceState)
+        pendingLaunchPaywall = (savedInstanceState == null)
         
         AdManager.initialize(this)
         BillingManager.initialize(this)
@@ -202,22 +205,22 @@ class MainActivity : ComponentActivity() {
         }
 
         // App Open Ad & Rating - Foreground Resumption Logic
-        ProcessLifecycleOwner.get().lifecycle.addObserver(object : DefaultLifecycleObserver {
+        val observer = object : DefaultLifecycleObserver {
             override fun onStart(owner: LifecycleOwner) {
                 // Auto-refresh lists and detect uninstalled apps on resume
                 viewModel.refreshHistory()
 
-                // Capture cold-start flag immediately and flip it
+                // Capture cold-start and fresh-launch flags immediately and flip them
                 val isColdStart = AdManager.appLifecycleFirstStart
                 AdManager.appLifecycleFirstStart = false
+                val shouldShowLaunchPaywall = pendingLaunchPaywall || isColdStart
+                pendingLaunchPaywall = false
 
                 // Register what happens when the app open ad is dismissed.
-                // This fires from AdManager.onAdDismissedFullScreenContent, so it works
-                // regardless of which path showed the ad (fast-load vs wait-loop).
                 AdManager.onAppOpenAdDismissed = {
-                    if (isColdStart) {
+                    if (shouldShowLaunchPaywall) {
                         lifecycleScope.launch {
-                            delay(600)
+                            delay(150)
                             viewModel.triggerPaywall()
                         }
                     } else {
@@ -228,19 +231,30 @@ class MainActivity : ComponentActivity() {
                 lifecycleScope.launch {
                     if (AdManager.isAdShowing()) return@launch
 
-                    // Cold start: wait up to 5 sec for ad before giving up
-                    if (isColdStart) {
+                    // Wait up to 2 sec for cold-start App Open Ad before falling through to paywall
+                    if (isColdStart && !BillingManager.isPremium.value) {
                         var timeout = 0
-                        while (!AdManager.isAppOpenReady() && timeout < 50) {
+                        while (!AdManager.isAppOpenReady() && timeout < 20) {
                             delay(100)
                             timeout++
                         }
                     }
 
-                    AdManager.showAppOpenAdIfAvailable()
+                    AdManager.showAppOpenAdIfAvailable(
+                        onDismiss = {
+                            if (shouldShowLaunchPaywall && !AdManager.appOpenWasActuallyShown) {
+                                lifecycleScope.launch {
+                                    delay(150)
+                                    viewModel.triggerPaywall()
+                                }
+                            }
+                        }
+                    )
                 }
             }
-        })
+        }
+        processLifecycleObserver = observer
+        ProcessLifecycleOwner.get().lifecycle.addObserver(observer)
 
         // Automated Storage Sweep on Launch
         if (viewModel.scanOnLaunch.value && viewModel.hasAllFilesAccess()) {
@@ -344,6 +358,10 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        processLifecycleObserver?.let {
+            ProcessLifecycleOwner.get().lifecycle.removeObserver(it)
+            processLifecycleObserver = null
+        }
         try {
             unregisterReceiver(packageRemovedReceiver)
         } catch (e: Exception) {
@@ -1353,6 +1371,41 @@ data class HistoryAppRecord(
 )
 
 @Composable
+fun SparklesIcon(tint: Color, modifier: Modifier = Modifier) {
+    val vector = remember {
+        ImageVector.Builder(
+            name = "Sparkles",
+            defaultWidth = 24.dp,
+            defaultHeight = 24.dp,
+            viewportWidth = 24f,
+            viewportHeight = 24f
+        ).apply {
+            path(fill = SolidColor(Color.White)) {
+                moveTo(10f, 3f)
+                lineTo(11.8f, 8.2f)
+                lineTo(17f, 10f)
+                lineTo(11.8f, 11.8f)
+                lineTo(10f, 17f)
+                lineTo(8.2f, 11.8f)
+                lineTo(3f, 10f)
+                lineTo(8.2f, 8.2f)
+                close()
+                moveTo(18f, 13f)
+                lineTo(19f, 16f)
+                lineTo(22f, 17f)
+                lineTo(19f, 18f)
+                lineTo(18f, 21f)
+                lineTo(17f, 18f)
+                lineTo(14f, 17f)
+                lineTo(17f, 16f)
+                close()
+            }
+        }.build()
+    }
+    Icon(imageVector = vector, contentDescription = null, tint = tint, modifier = modifier)
+}
+
+@Composable
 fun PaywallScreen(
     isDarkTheme: Boolean,
     onDismiss: () -> Unit,
@@ -1363,6 +1416,7 @@ fun PaywallScreen(
     var selectedPlanId by rememberSaveable { mutableStateOf(BillingManager.PRODUCT_YEARLY) }
     val isPremium by BillingManager.isPremium.collectAsState()
     val prices by BillingManager.productPrices.collectAsState()
+    val planOffers by BillingManager.planOffers.collectAsState()
     val isRestoring by BillingManager.isRestoring.collectAsState()
     val restoreResult by BillingManager.restoreResult.collectAsState()
     val pricesLoaded by BillingManager.pricesLoaded.collectAsState()
@@ -1372,15 +1426,25 @@ fun PaywallScreen(
         if (isPremium) onPurchaseSuccess()
     }
 
-    // Collect isBillingReadyFlow so we fetch fresh prices the moment billing
-    // connects — even if the paywall opens before the billing client is ready.
-    // This ensures Play Console price changes are always reflected.
+    // Collect isBillingReadyFlow so we fetch fresh prices & trial offers the moment billing connects.
     LaunchedEffect(Unit) {
         BillingManager.isBillingReadyFlow.collect { isReady ->
             if (isReady) {
-                BillingManager.fetchProductDetails()
+                BillingManager.fetchProductDetails(silent = BillingManager.pricesLoaded.value)
             }
         }
+    }
+
+    // Silently refresh prices whenever the screen resumes
+    val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME && BillingManager.isBillingReady) {
+                BillingManager.fetchProductDetails(silent = true)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     // Show snackbar feedback for restore result
@@ -1396,332 +1460,569 @@ fun PaywallScreen(
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
         UninstallerTheme(darkTheme = isDarkTheme) {
-        val bgColor = MaterialTheme.colorScheme.background
-        val surfaceColor = MaterialTheme.colorScheme.surfaceVariant
-        val onSurfaceColor = MaterialTheme.colorScheme.onSurface
-        val onSurfaceVariantColor = MaterialTheme.colorScheme.onSurfaceVariant
+            val bgColor = MaterialTheme.colorScheme.background
+            val onSurfaceColor = MaterialTheme.colorScheme.onSurface
+            val onSurfaceVariantColor = MaterialTheme.colorScheme.onSurfaceVariant
 
-        Surface(
-            modifier = Modifier.fillMaxSize(),
-            color = bgColor
-        ) {
-            Scaffold(
-                snackbarHost = { SnackbarHost(snackbarHostState) },
-                containerColor = Color.Transparent
-            ) { scaffoldPadding ->
-            Box(modifier = Modifier.fillMaxSize().background(
-                Brush.verticalGradient(
-                    listOf(
-                        bgColor,
-                        surfaceColor.copy(alpha = 0.6f)
-                    )
-                )
-            ).padding(scaffoldPadding)) {
-                // Background Glow
-                Box(modifier = Modifier
-                    .size(300.dp)
-                    .align(Alignment.TopCenter)
-                    .graphicsLayer(translationY = -150f)
-                    .background(Brush.radialGradient(listOf(LogoPurple.copy(alpha = 0.15f), Color.Transparent)))
-                )
-
-                Column(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .statusBarsPadding()
-                        .navigationBarsPadding()
-                        .verticalScroll(rememberScrollState())
-                        .padding(horizontal = 20.dp, vertical = 12.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally
-                ) {
-                    // Header with Close
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.End
+            Surface(
+                modifier = Modifier.fillMaxSize(),
+                color = bgColor
+            ) {
+                Scaffold(
+                    snackbarHost = { SnackbarHost(snackbarHostState) },
+                    containerColor = Color.Transparent
+                ) { scaffoldPadding ->
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(scaffoldPadding)
+                            .statusBarsPadding()
+                            .navigationBarsPadding()
+                            .padding(horizontal = 20.dp, vertical = 10.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally
                     ) {
-                        IconButton(onClick = onDismiss) {
-                            Icon(Icons.Default.Close, null, tint = onSurfaceColor.copy(alpha = 0.5f))
-                        }
-                    }
-
-                    Spacer(modifier = Modifier.height(20.dp))
-
-                    // App Logo + Crown
-                    Box(contentAlignment = Alignment.BottomEnd) {
-                        Surface(
-                            modifier = Modifier.size(80.dp),
-                            shape = RoundedCornerShape(20.dp),
-                            color = surfaceColor.copy(alpha = 0.5f),
-                            border = BorderStroke(1.dp, onSurfaceColor.copy(alpha = 0.1f))
+                        // Top bar: Circular close button on top-right
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.End
                         ) {
-                            Image(
-                                painter = painterResource(id = R.mipmap.ic_launcher_foreground),
-                                contentDescription = null,
-                                modifier = Modifier.padding(8.dp)
-                            )
+                            Surface(
+                                modifier = Modifier.size(44.dp),
+                                shape = CircleShape,
+                                color = onSurfaceColor.copy(alpha = 0.08f)
+                            ) {
+                                IconButton(onClick = onDismiss) {
+                                    Icon(
+                                        imageVector = Icons.Default.Close,
+                                        contentDescription = "Close",
+                                        tint = onSurfaceColor.copy(alpha = 0.8f),
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
+                            }
                         }
-                        Surface(
-                            color = PremiumGold,
-                            shape = CircleShape,
-                            modifier = Modifier.offset(x = 8.dp, y = 8.dp)
+
+                        // Scrollable middle content
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth()
+                                .verticalScroll(rememberScrollState()),
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            Spacer(modifier = Modifier.height(10.dp))
+
+                            Text(
+                                text = stringResource(R.string.paywall_title),
+                                fontSize = 26.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = onSurfaceColor,
+                                textAlign = TextAlign.Center
+                            )
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Text(
+                                text = stringResource(R.string.paywall_subtitle),
+                                fontSize = 14.sp,
+                                color = onSurfaceVariantColor,
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier.padding(horizontal = 12.dp)
+                            )
+
+                            Spacer(modifier = Modifier.height(24.dp))
+
+                            // 4 feature rows with dedicated icons
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp),
+                                verticalArrangement = Arrangement.spacedBy(14.dp)
+                            ) {
+                                PaywallFeatureRow(
+                                    text = stringResource(R.string.paywall_feature_advanced),
+                                    icon = { SparklesIcon(tint = EmeraldGreen, modifier = Modifier.size(20.dp)) }
+                                )
+                                PaywallFeatureRow(
+                                    text = stringResource(R.string.paywall_feature_storage),
+                                    icon = {
+                                        Icon(
+                                            painter = painterResource(id = R.drawable.ic_system_update),
+                                            contentDescription = null,
+                                            tint = EmeraldGreen,
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                    }
+                                )
+                                PaywallFeatureRow(
+                                    text = stringResource(R.string.paywall_feature_history),
+                                    icon = {
+                                        Icon(
+                                            painter = painterResource(id = R.drawable.ic_history),
+                                            contentDescription = null,
+                                            tint = EmeraldGreen,
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                    }
+                                )
+                                PaywallFeatureRow(
+                                    text = stringResource(R.string.paywall_feature_no_ads),
+                                    icon = {
+                                        Icon(
+                                            painter = painterResource(id = R.drawable.ic_privacy_tip),
+                                            contentDescription = null,
+                                            tint = EmeraldGreen,
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                    }
+                                )
+                            }
+
+                            Spacer(modifier = Modifier.height(28.dp))
+
+                            val monthlyOffer = planOffers[BillingManager.PRODUCT_MONTHLY]
+                            val yearlyOffer = planOffers[BillingManager.PRODUCT_YEARLY]
+
+                            val monthlyPriceStr = monthlyOffer?.formattedPrice ?: prices[BillingManager.PRODUCT_MONTHLY]
+                            val yearlyPriceStr = yearlyOffer?.formattedPrice ?: prices[BillingManager.PRODUCT_YEARLY]
+
+                            val isLoading = !pricesLoaded
+
+                            val savingsPercent = remember(monthlyOffer, yearlyOffer, monthlyPriceStr, yearlyPriceStr) {
+                                val mMicros = monthlyOffer?.priceAmountMicros ?: 0L
+                                val yMicros = yearlyOffer?.priceAmountMicros ?: 0L
+                                if (mMicros > 0L && yMicros > 0L) {
+                                    Math.round((1f - (yMicros / 12f) / mMicros) * 100f).coerceIn(0, 99)
+                                } else {
+                                    val mPriceNum = monthlyPriceStr?.replace(Regex("[^0-9,.]"), "")?.replace(",", ".")?.toFloatOrNull()
+                                    val yPriceNum = yearlyPriceStr?.replace(Regex("[^0-9,.]"), "")?.replace(",", ".")?.toFloatOrNull()
+                                    if (mPriceNum != null && yPriceNum != null && mPriceNum > 0f) {
+                                        Math.round((1f - (yPriceNum / 12f) / mPriceNum) * 100f).coerceIn(0, 99)
+                                    } else 0
+                                }
+                            }
+
+                            val yearlyTitle = if (savingsPercent > 0) {
+                                stringResource(R.string.paywall_yearly_discount, savingsPercent)
+                            } else {
+                                stringResource(R.string.paywall_plan_yearly)
+                            }
+
+                            val monthlySubtitle = if (monthlyOffer?.hasFreeTrial == true && monthlyPriceStr != null) {
+                                stringResource(R.string.paywall_monthly_trial_subtitle, monthlyOffer.freeTrialDays, monthlyPriceStr)
+                            } else {
+                                stringResource(R.string.paywall_monthly_subtitle)
+                            }
+
+                            val yearlySubtitle = if (yearlyOffer?.hasFreeTrial == true && yearlyPriceStr != null) {
+                                stringResource(R.string.paywall_yearly_trial_subtitle, yearlyOffer.freeTrialDays, yearlyPriceStr)
+                            } else {
+                                stringResource(R.string.paywall_yearly_subtitle)
+                            }
+
+                            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                                PaywallPlanCard(
+                                    name = yearlyTitle,
+                                    subtitle = yearlySubtitle,
+                                    price = yearlyPriceStr ?: "—",
+                                    popularBadge = stringResource(R.string.paywall_badge_popular),
+                                    selected = selectedPlanId == BillingManager.PRODUCT_YEARLY,
+                                    isLoading = isLoading,
+                                    onClick = { selectedPlanId = BillingManager.PRODUCT_YEARLY }
+                                )
+                                PaywallPlanCard(
+                                    name = stringResource(R.string.paywall_plan_monthly),
+                                    subtitle = monthlySubtitle,
+                                    price = monthlyPriceStr ?: "—",
+                                    selected = selectedPlanId == BillingManager.PRODUCT_MONTHLY,
+                                    isLoading = isLoading,
+                                    onClick = { selectedPlanId = BillingManager.PRODUCT_MONTHLY }
+                                )
+                            }
+
+                            Spacer(modifier = Modifier.height(16.dp))
+                        }
+
+                        // Bottom pinned CTA & links
+                        val monthlyOfferBottom = planOffers[BillingManager.PRODUCT_MONTHLY]
+                        val yearlyOfferBottom = planOffers[BillingManager.PRODUCT_YEARLY]
+                        val monthlyPriceBottom = monthlyOfferBottom?.formattedPrice ?: prices[BillingManager.PRODUCT_MONTHLY]
+                        val yearlyPriceBottom = yearlyOfferBottom?.formattedPrice ?: prices[BillingManager.PRODUCT_YEARLY]
+                        val selectedOffer = planOffers[selectedPlanId]
+                        val selectedPriceStr = if (selectedPlanId == BillingManager.PRODUCT_MONTHLY) monthlyPriceBottom else yearlyPriceBottom
+                        val isSubscribeEnabled = pricesLoaded && selectedPriceStr != null
+
+                        val ctaLabel = when {
+                            selectedOffer?.hasFreeTrial == true && selectedOffer.freeTrialDays > 0 ->
+                                stringResource(R.string.paywall_start_free_trial, selectedOffer.freeTrialDays)
+                            selectedPriceStr != null ->
+                                stringResource(R.string.paywall_unlock_price, selectedPriceStr)
+                            else ->
+                                stringResource(R.string.paywall_action_subscribe)
+                        }
+
+                        Button(
+                            onClick = {
+                                activity?.let { BillingManager.launchPurchase(it, selectedPlanId) }
+                            },
+                            enabled = isSubscribeEnabled,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(56.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = EmeraldGreen,
+                                disabledContainerColor = EmeraldGreen.copy(alpha = 0.5f)
+                            ),
+                            shape = RoundedCornerShape(16.dp)
                         ) {
                             Icon(
-                                Icons.Default.Star, 
-                                null, 
-                                tint = Color.Black, 
-                                modifier = Modifier.padding(4.dp).size(16.dp)
+                                imageVector = Icons.Default.Star,
+                                contentDescription = null,
+                                tint = PremiumGold,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = ctaLabel,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 17.sp,
+                                color = Color.White
+                            )
+                        }
+
+                        Spacer(modifier = Modifier.height(10.dp))
+
+                        Text(
+                            text = stringResource(R.string.paywall_guarantee),
+                            fontSize = 11.sp,
+                            color = onSurfaceVariantColor.copy(alpha = 0.75f),
+                            textAlign = TextAlign.Center
+                        )
+
+                        Spacer(modifier = Modifier.height(8.dp))
+
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            if (isRestoring) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(12.dp),
+                                    color = EmeraldGreen,
+                                    strokeWidth = 2.dp
+                                )
+                                Text(
+                                    text = "Restoring...",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = EmeraldGreen
+                                )
+                            } else {
+                                Text(
+                                    text = stringResource(R.string.paywall_action_restore),
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = EmeraldGreen,
+                                    modifier = Modifier.clickable { BillingManager.restorePurchases() }
+                                )
+                            }
+                            Text("•", fontSize = 11.sp, color = onSurfaceVariantColor.copy(alpha = 0.4f))
+                            Text(
+                                text = stringResource(R.string.paywall_privacy),
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = onSurfaceVariantColor.copy(alpha = 0.8f),
+                                modifier = Modifier.clickable {
+                                    try {
+                                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://zeetechsolutionspvt.blogspot.com/2026/02/uninstaller.html")))
+                                    } catch (_: Exception) {}
+                                }
+                            )
+                            Text("•", fontSize = 11.sp, color = onSurfaceVariantColor.copy(alpha = 0.4f))
+                            Text(
+                                text = stringResource(R.string.paywall_terms),
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = onSurfaceVariantColor.copy(alpha = 0.8f),
+                                modifier = Modifier.clickable {
+                                    try {
+                                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://zeetechsolutionspvt.blogspot.com/2026/02/uninstaller.html")))
+                                    } catch (_: Exception) {}
+                                }
                             )
                         }
                     }
-
-                    Spacer(modifier = Modifier.height(16.dp))
-
-                    Text(
-                        text = stringResource(R.string.paywall_title),
-                        fontSize = 28.sp,
-                        fontWeight = FontWeight.Black,
-                        color = onSurfaceColor
-                    )
-                    Text(
-                        text = stringResource(R.string.paywall_subtitle),
-                        fontSize = 14.sp,
-                        color = onSurfaceVariantColor
-                    )
-
-                    Column(
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        PaywallFeatureItem(stringResource(R.string.paywall_feature_ads))
-                        PaywallFeatureItem(stringResource(R.string.paywall_feature_history))
-                        PaywallFeatureItem(stringResource(R.string.paywall_feature_future))
-                    }
-
-                    Spacer(modifier = Modifier.height(24.dp))
-
-                    // Shows animated shimmer loading state until real localized prices are loaded from Play Billing.
-                    val monthlyPriceStr = prices[BillingManager.PRODUCT_MONTHLY]
-                    val yearlyPriceStr = prices[BillingManager.PRODUCT_YEARLY]
-                    val lifetimePriceStr = prices[BillingManager.PRODUCT_LIFETIME]
-
-                    val isLoading = !pricesLoaded
-
-                    val mPriceNum = monthlyPriceStr?.replace(Regex("[^0-9,.]"), "")?.replace(",", ".")?.toFloatOrNull()
-                    val yPriceNum = yearlyPriceStr?.replace(Regex("[^0-9,.]"), "")?.replace(",", ".")?.toFloatOrNull()
-                    val savingsPercent = if (mPriceNum != null && yPriceNum != null && mPriceNum > 0f) {
-                        Math.round((1f - (yPriceNum / 12f) / mPriceNum) * 100f).coerceAtLeast(0)
-                    } else 44
-                    val yearlyBadgeText = "SAVE $savingsPercent%"
-
-                    val isSubscribeEnabled = !isLoading && when (selectedPlanId) {
-                        BillingManager.PRODUCT_MONTHLY -> monthlyPriceStr != null
-                        BillingManager.PRODUCT_YEARLY -> yearlyPriceStr != null
-                        BillingManager.PRODUCT_LIFETIME -> lifetimePriceStr != null
-                        else -> false
-                    }
-
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        PaywallPlanCard(
-                            id = BillingManager.PRODUCT_MONTHLY,
-                            name = stringResource(R.string.paywall_plan_monthly),
-                            price = monthlyPriceStr ?: "—",
-                            period = stringResource(R.string.paywall_per_month),
-                            selected = selectedPlanId == BillingManager.PRODUCT_MONTHLY,
-                            isLoading = isLoading,
-                            onClick = { selectedPlanId = BillingManager.PRODUCT_MONTHLY }
-                        )
-                        PaywallPlanCard(
-                            id = BillingManager.PRODUCT_YEARLY,
-                            name = stringResource(R.string.paywall_plan_yearly),
-                            price = yearlyPriceStr ?: "—",
-                            period = stringResource(R.string.paywall_per_year),
-                            badge = yearlyBadgeText,
-                            selected = selectedPlanId == BillingManager.PRODUCT_YEARLY,
-                            isLoading = isLoading,
-                            onClick = { selectedPlanId = BillingManager.PRODUCT_YEARLY }
-                        )
-                        PaywallPlanCard(
-                            id = BillingManager.PRODUCT_LIFETIME,
-                            name = stringResource(R.string.paywall_plan_lifetime),
-                            price = lifetimePriceStr ?: "—",
-                            period = stringResource(R.string.paywall_one_time),
-                            badge = stringResource(R.string.paywall_badge_lifetime),
-                            selected = selectedPlanId == BillingManager.PRODUCT_LIFETIME,
-                            isLoading = isLoading,
-                            onClick = { selectedPlanId = BillingManager.PRODUCT_LIFETIME }
-                        )
-                    }
-
-                    Spacer(modifier = Modifier.height(24.dp))
-
-                    Button(
-                        onClick = { 
-                            activity?.let { BillingManager.launchPurchase(it, selectedPlanId) }
-                        },
-                        enabled = isSubscribeEnabled,
-                        modifier = Modifier.fillMaxWidth().height(56.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = EmeraldGreen,
-                            disabledContainerColor = EmeraldGreen.copy(alpha = 0.5f)
-                        ),
-                        shape = RoundedCornerShape(16.dp)
-                    ) {
-                        Text(stringResource(R.string.paywall_action_subscribe), fontWeight = FontWeight.Bold, fontSize = 18.sp)
-                    }
-
-                    Spacer(modifier = Modifier.height(16.dp))
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.Center,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        if (isRestoring) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(14.dp),
-                                color = EmeraldGreen,
-                                strokeWidth = 2.dp
-                            )
-                            Spacer(Modifier.width(8.dp))
-                            Text(
-                                text = "Restoring...",
-                                fontSize = 12.sp,
-                                color = EmeraldGreen
-                            )
-                        } else {
-                            Text(
-                                text = stringResource(R.string.paywall_action_restore),
-                                fontSize = 12.sp,
-                                color = EmeraldGreen,
-                                modifier = Modifier.clickable { BillingManager.restorePurchases() }
-                            )
-                        }
-                    }
-                    
-                    Spacer(modifier = Modifier.height(8.dp))
-                    
-                    Text(
-                        text = stringResource(R.string.paywall_footer_note),
-                        fontSize = 10.sp,
-                        color = onSurfaceVariantColor.copy(alpha = 0.6f),
-                        textAlign = TextAlign.Center
-                    )
                 }
             }
-            }
-        }
         }
     }
 }
 
 @Composable
-fun PaywallFeatureItem(text: String) {
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Icon(Icons.Default.CheckCircle, null, tint = EmeraldGreen, modifier = Modifier.size(20.dp))
-        Spacer(modifier = Modifier.width(12.dp))
-        Text(text = text, color = MaterialTheme.colorScheme.onSurface, fontWeight = FontWeight.Medium)
+fun PaywallFeatureRow(
+    text: String,
+    icon: @Composable () -> Unit
+) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        icon()
+        Spacer(modifier = Modifier.width(14.dp))
+        Text(
+            text = text,
+            fontSize = 14.sp,
+            color = MaterialTheme.colorScheme.onSurface,
+            fontWeight = FontWeight.Medium
+        )
     }
 }
 
 @Composable
 fun PaywallPlanCard(
-    id: String,
     name: String,
+    subtitle: String,
     price: String,
-    period: String,
-    badge: String? = null,
+    popularBadge: String? = null,
     selected: Boolean,
     isLoading: Boolean = false,
     onClick: () -> Unit
 ) {
+    val cardShape = RoundedCornerShape(16.dp)
+    val contentModifier = if (isLoading) {
+        val transition = rememberInfiniteTransition(label = "shimmer")
+        val alpha by transition.animateFloat(
+            initialValue = 0.3f,
+            targetValue = 0.7f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 800, easing = FastOutSlowInEasing),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "shimmer_alpha"
+        )
+        Modifier.graphicsLayer { this.alpha = alpha }
+    } else {
+        Modifier
+    }
+
     Surface(
         modifier = Modifier
             .fillMaxWidth()
+            .clip(cardShape)
             .clickable(enabled = !isLoading) { onClick() },
-        shape = RoundedCornerShape(16.dp),
-        color = if (selected && !isLoading) EmeraldGreen.copy(alpha = 0.1f) else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.3f),
+        shape = cardShape,
+        color = if (selected && !isLoading) EmeraldGreen.copy(alpha = 0.12f) else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.3f),
         border = BorderStroke(
-            if (selected && !isLoading) 2.dp else 1.dp,
-            if (selected && !isLoading) EmeraldGreen else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.1f)
+            width = if (selected && !isLoading) 2.dp else 1.dp,
+            color = if (selected && !isLoading) EmeraldGreen else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.14f)
         )
     ) {
-        val rowModifier = if (isLoading) {
-            val transition = rememberInfiniteTransition(label = "shimmer")
-            val alpha by transition.animateFloat(
-                initialValue = 0.3f,
-                targetValue = 0.7f,
-                animationSpec = infiniteRepeatable(
-                    animation = tween(durationMillis = 800, easing = FastOutSlowInEasing),
-                    repeatMode = RepeatMode.Reverse
-                ),
-                label = "shimmer_alpha"
-            )
-            Modifier
-                .padding(start = 8.dp, top = 12.dp, end = 12.dp, bottom = 12.dp)
-                .graphicsLayer { this.alpha = alpha }
-        } else {
-            Modifier.padding(start = 8.dp, top = 12.dp, end = 12.dp, bottom = 12.dp)
-        }
+        Box(modifier = contentModifier.fillMaxWidth()) {
+            // Flush top-right corner MOST POPULAR badge
+            if (popularBadge != null && !isLoading) {
+                Surface(
+                    color = EmeraldGreen,
+                    shape = RoundedCornerShape(bottomStart = 10.dp),
+                    modifier = Modifier.align(Alignment.TopEnd)
+                ) {
+                    Text(
+                        text = popularBadge,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Black,
+                        color = Color.White,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                }
+            }
 
-        Row(
-            modifier = rowModifier,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            RadioButton(
-                selected = selected && !isLoading,
-                onClick = if (isLoading) null else onClick,
-                enabled = !isLoading,
-                colors = RadioButtonDefaults.colors(selectedColor = EmeraldGreen, unselectedColor = Color.Gray)
-            )
-            Spacer(modifier = Modifier.width(4.dp))
-            Column(modifier = Modifier.weight(1f)) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(
+                        start = 18.dp,
+                        end = 18.dp,
+                        top = if (popularBadge != null) 28.dp else 20.dp,
+                        bottom = 20.dp
+                    ),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = name,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 17.sp,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = if (isLoading) "Loading..." else subtitle,
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Spacer(modifier = Modifier.width(12.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(text = name, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurface)
-                    if (badge != null && !isLoading) {
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Surface(
-                            color = if (id == BillingManager.PRODUCT_LIFETIME) PremiumGold else EmeraldGreen,
-                            shape = RoundedCornerShape(4.dp)
-                        ) {
+                    if (isLoading) {
+                        Box(
+                            modifier = Modifier
+                                .width(72.dp)
+                                .height(20.dp)
+                                .clip(RoundedCornerShape(4.dp))
+                                .background(MaterialTheme.colorScheme.onSurface.copy(alpha = 0.2f))
+                        )
+                    } else {
+                        AnimatedContent(
+                            targetState = price,
+                            transitionSpec = {
+                                fadeIn(animationSpec = tween(300)) togetherWith
+                                    fadeOut(animationSpec = tween(150))
+                            },
+                            label = "price_anim"
+                        ) { displayPrice ->
                             Text(
-                                text = badge,
-                                fontSize = 9.sp,
-                                fontWeight = FontWeight.Black,
-                                color = if (id == BillingManager.PRODUCT_LIFETIME) Color.Black else Color.White,
-                                modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
+                                text = displayPrice,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 17.sp,
+                                color = MaterialTheme.colorScheme.onSurface,
                                 maxLines = 1,
                                 softWrap = false
+                            )
+                        }
+                        if (selected) {
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Icon(
+                                imageVector = Icons.Default.Check,
+                                contentDescription = "Selected",
+                                tint = EmeraldGreen,
+                                modifier = Modifier.size(20.dp)
                             )
                         }
                     }
                 }
             }
-            Row(verticalAlignment = Alignment.Bottom) {
-                if (isLoading) {
-                    Box(
-                        modifier = Modifier
-                            .width(70.dp)
-                            .height(20.dp)
-                            .clip(RoundedCornerShape(4.dp))
-                            .background(MaterialTheme.colorScheme.onSurface.copy(alpha = 0.2f))
-                    )
-                } else {
-                    AnimatedContent(
-                        targetState = price,
-                        transitionSpec = {
-                            fadeIn(animationSpec = tween(300)) togetherWith
-                            fadeOut(animationSpec = tween(150))
-                        },
-                        label = "price_anim"
-                    ) { displayPrice ->
-                        Text(
-                            text = displayPrice,
-                            fontWeight = FontWeight.Black,
-                            fontSize = 18.sp,
-                            color = MaterialTheme.colorScheme.onSurface
+        }
+    }
+}
+
+@Composable
+fun UnlockHistoryDialog(
+    onDismiss: () -> Unit,
+    onWatchAd: () -> Unit,
+    onGoPro: () -> Unit
+) {
+    LaunchedEffect(Unit) {
+        AdManager.loadRewarded()
+    }
+
+    Dialog(onDismissRequest = onDismiss) {
+        Surface(
+            shape = RoundedCornerShape(28.dp),
+            color = MaterialTheme.colorScheme.surface,
+            tonalElevation = 6.dp,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 24.dp, vertical = 24.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Surface(
+                    modifier = Modifier.size(60.dp),
+                    shape = CircleShape,
+                    color = EmeraldGreen.copy(alpha = 0.15f)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            painter = painterResource(id = R.drawable.ic_history),
+                            contentDescription = null,
+                            tint = EmeraldGreen,
+                            modifier = Modifier.size(28.dp)
                         )
                     }
-                    Text(text = period, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(bottom = 2.dp))
+                }
+
+                Spacer(modifier = Modifier.height(16.dp))
+
+                Text(
+                    text = stringResource(R.string.dialog_unlock_history_title),
+                    fontSize = 20.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    textAlign = TextAlign.Center
+                )
+
+                Spacer(modifier = Modifier.height(10.dp))
+
+                Text(
+                    text = stringResource(R.string.dialog_unlock_history_desc),
+                    fontSize = 13.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center
+                )
+
+                Spacer(modifier = Modifier.height(22.dp))
+
+                Button(
+                    onClick = onWatchAd,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(50.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = EmeraldGreen),
+                    shape = RoundedCornerShape(14.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.PlayArrow,
+                        contentDescription = null,
+                        tint = Color.White,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = stringResource(R.string.action_watch_ad_24h),
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 14.sp,
+                        color = Color.White
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+
+                OutlinedButton(
+                    onClick = onGoPro,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(50.dp),
+                    border = BorderStroke(1.5.dp, PremiumGold),
+                    shape = RoundedCornerShape(14.dp)
+                ) {
+                    SparklesIcon(tint = PremiumGold, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = stringResource(R.string.action_go_pro_unlimited),
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 14.sp,
+                        color = PremiumGold
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End
+                ) {
+                    TextButton(onClick = onDismiss) {
+                        Text(
+                            text = stringResource(R.string.action_not_now),
+                            fontWeight = FontWeight.Bold,
+                            color = EmeraldGreen
+                        )
+                    }
                 }
             }
         }
@@ -1741,34 +2042,29 @@ fun UninstallerApp(
     var currentScreen by rememberSaveable { mutableStateOf("home") }
     var prevScreen by rememberSaveable { mutableStateOf("home") }
     var showPaywall by rememberSaveable { mutableStateOf(false) }
-    var paywallSource by rememberSaveable { mutableStateOf("") } // "launch", "history", "settings"
+    var paywallSource by rememberSaveable { mutableStateOf("") } // "launch", "history", "settings", "shredder"
+    var showHistoryUnlockDialog by remember { mutableStateOf(false) }
     val isPremium by BillingManager.isPremium.collectAsState()
     val currentUiState by viewModel.uiState.collectAsState()
     val context = LocalContext.current
     val activity = remember(context) { context.findActivity() as? MainActivity }
     val haptics = androidx.compose.ui.platform.LocalHapticFeedback.current
-    
-    // ── Launch Paywall Logic ──────────────────────────────────────────────────
+
+    fun isHistoryUnlocked(): Boolean {
+        if (isPremium) return true
+        val prefs = context.getSharedPreferences("surgical_uninstaller_prefs", Context.MODE_PRIVATE)
+        val unlockUntil = prefs.getLong("history_ad_unlock_until", 0L)
+        return System.currentTimeMillis() < unlockUntil
+    }
+
+    // ── Launch Paywall Logic (appears on every app open when not Pro) ────────
     val triggerSignal by viewModel.triggerPaywallSignal.collectAsState()
-    
+
     LaunchedEffect(triggerSignal, isPremium) {
-        if (triggerSignal && !isPremium) {
-            val prefs = context.getSharedPreferences("surgical_uninstaller_prefs", Context.MODE_PRIVATE)
-            val lastShownDate = prefs.getString("paywall_last_shown_date", "") ?: ""
-            val lastVersion = prefs.getInt("paywall_last_version", 0)
-            val currentVersion = viewModel.appVersionCode
-            
-            val calendar = java.util.Calendar.getInstance()
-            val today = "${calendar.get(java.util.Calendar.YEAR)}-${calendar.get(java.util.Calendar.MONTH)}-${calendar.get(java.util.Calendar.DAY_OF_MONTH)}"
-
-            val isFirstInstall = lastShownDate.isEmpty()
-            val isUpdate = lastVersion != 0 && lastVersion < currentVersion
-            val isNewDay = lastShownDate != today
-
-            if (isFirstInstall || isUpdate || isNewDay) {
+        if (triggerSignal) {
+            if (!isPremium) {
                 paywallSource = "launch"
                 showPaywall = true
-                prefs.edit().putInt("paywall_last_version", currentVersion).apply()
             }
             viewModel.consumePaywallTrigger()
         }
@@ -1855,7 +2151,7 @@ fun UninstallerApp(
                     },
                     onHomeClick = { navigateHome() },
                     showSettings = currentScreen == "home",
-                    isPremium = isPremium,
+                    isPremium = isHistoryUnlocked(),
                     // Home: Refresh + History | Settings: Share + History | History: Refresh + Settings
                     onRefresh = when (currentScreen) {
                         "home" -> {
@@ -1883,11 +2179,10 @@ fun UninstallerApp(
                     onSettingsNav = if (currentScreen == "history") { { currentScreen = "settings" } } else null,
                     onHistory = if (currentScreen != "history") {
                         {
-                            if (isPremium) {
+                            if (isHistoryUnlocked()) {
                                 currentScreen = "history"
                             } else {
-                                paywallSource = "history"
-                                showPaywall = true
+                                showHistoryUnlockDialog = true
                             }
                         }
                     } else null
@@ -2074,22 +2369,41 @@ fun UninstallerApp(
             )
         }
 
+        if (showHistoryUnlockDialog) {
+            UnlockHistoryDialog(
+                onDismiss = { showHistoryUnlockDialog = false },
+                onWatchAd = {
+                    showHistoryUnlockDialog = false
+                    var rewarded = false
+                    AdManager.showRewarded(
+                        onRewardEarned = {
+                            rewarded = true
+                            val prefs = context.getSharedPreferences("surgical_uninstaller_prefs", Context.MODE_PRIVATE)
+                            val unlockUntil = System.currentTimeMillis() + 24L * 60L * 60L * 1000L
+                            prefs.edit().putLong("history_ad_unlock_until", unlockUntil).apply()
+                            currentScreen = "history"
+                        },
+                        onDismiss = {
+                            if (!rewarded) {
+                                Toast.makeText(context, "Loading ad, please try again.", Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    )
+                },
+                onGoPro = {
+                    showHistoryUnlockDialog = false
+                    paywallSource = "history"
+                    showPaywall = true
+                }
+            )
+        }
+
         if (showPaywall) {
             PaywallScreen(
                 isDarkTheme = isDarkTheme,
-                onDismiss = { 
-                    showPaywall = false
-                    val prefs = context.getSharedPreferences("surgical_uninstaller_prefs", Context.MODE_PRIVATE)
-                    val calendar = java.util.Calendar.getInstance()
-                    val today = "${calendar.get(java.util.Calendar.YEAR)}-${calendar.get(java.util.Calendar.MONTH)}-${calendar.get(java.util.Calendar.DAY_OF_MONTH)}"
-                    prefs.edit().putString("paywall_last_shown_date", today).apply()
-                },
+                onDismiss = { showPaywall = false },
                 onPurchaseSuccess = {
                     showPaywall = false
-                    val prefs = context.getSharedPreferences("surgical_uninstaller_prefs", Context.MODE_PRIVATE)
-                    val calendar = java.util.Calendar.getInstance()
-                    val today = "${calendar.get(java.util.Calendar.YEAR)}-${calendar.get(java.util.Calendar.MONTH)}-${calendar.get(java.util.Calendar.DAY_OF_MONTH)}"
-                    prefs.edit().putString("paywall_last_shown_date", today).apply()
                     if (paywallSource == "history") currentScreen = "history"
                 }
             )
@@ -3555,7 +3869,7 @@ fun LockedFeatureOverlay(onUnlockClick: () -> Unit) {
                 shape = RoundedCornerShape(12.dp)
             ) {
                 Text(
-                    text = "UNLOCK NOW",
+                    text = stringResource(R.string.settings_premium_title),
                     color = Color.Black,
                     fontWeight = FontWeight.Bold,
                     fontSize = 16.sp
@@ -4715,15 +5029,15 @@ fun SettingsScreen(
             }
         }
 
-        if (!isPremium) {
-            item {
+        item {
+            if (!isPremium) {
                 Surface(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clickable { onShowPaywall() },
                     color = PremiumCardBg,
                     shape = RoundedCornerShape(20.dp),
-                    border = BorderStroke(1.dp, PremiumGold.copy(alpha = 0.2f))
+                    border = BorderStroke(1.dp, PremiumGold.copy(alpha = 0.25f))
                 ) {
                     Row(
                         modifier = Modifier.padding(18.dp),
@@ -4735,9 +5049,9 @@ fun SettingsScreen(
                             color = PremiumGold.copy(alpha = 0.15f)
                         ) {
                             Icon(
-                                Icons.Default.Star, 
-                                null, 
-                                tint = PremiumGold, 
+                                Icons.Default.Star,
+                                null,
+                                tint = PremiumGold,
                                 modifier = Modifier.padding(8.dp)
                             )
                         }
@@ -4747,11 +5061,57 @@ fun SettingsScreen(
                             Text(stringResource(R.string.settings_premium_desc), fontSize = 12.sp, color = Color.Gray)
                         }
                         Icon(
-                            Icons.AutoMirrored.Filled.KeyboardArrowRight, 
-                            null, 
-                            tint = Color.Gray, 
+                            Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                            null,
+                            tint = Color.Gray,
                             modifier = Modifier.size(20.dp)
                         )
+                    }
+                }
+            } else {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    color = EmeraldGreen.copy(alpha = 0.12f),
+                    shape = RoundedCornerShape(20.dp),
+                    border = BorderStroke(1.dp, EmeraldGreen.copy(alpha = 0.35f))
+                ) {
+                    Column(modifier = Modifier.padding(18.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Surface(
+                                modifier = Modifier.size(40.dp),
+                                shape = CircleShape,
+                                color = EmeraldGreen.copy(alpha = 0.18f)
+                            ) {
+                                Icon(
+                                    Icons.Default.Star,
+                                    null,
+                                    tint = PremiumGold,
+                                    modifier = Modifier.padding(8.dp)
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(14.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(stringResource(R.string.premium_active), fontWeight = FontWeight.Black, fontSize = 16.sp, color = EmeraldGreen)
+                                Text(stringResource(R.string.premium_active_desc), fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        }
+                        Spacer(modifier = Modifier.height(12.dp))
+                        OutlinedButton(
+                            onClick = {
+                                try {
+                                    val intent = Intent(
+                                        Intent.ACTION_VIEW,
+                                        Uri.parse("https://play.google.com/store/account/subscriptions?package=${context.packageName}")
+                                    )
+                                    context.startActivity(intent)
+                                } catch (_: Exception) {}
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, EmeraldGreen.copy(alpha = 0.5f)),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(stringResource(R.string.action_manage_subscription), color = EmeraldGreen, fontWeight = FontWeight.Bold)
+                        }
                     }
                 }
             }

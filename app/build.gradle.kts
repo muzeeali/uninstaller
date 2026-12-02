@@ -75,7 +75,7 @@ dependencies {
     // User Messaging Platform for consent (UMP)
     implementation("com.google.android.ump:user-messaging-platform:4.0.0")
     // Google Play Billing (for in-app subscriptions)
-    implementation("com.android.billingclient:billing-ktx:8.0.0")
+    implementation("com.android.billingclient:billing-ktx:9.1.0")
     // App Updates & Reviews
     implementation(libs.play.app.update)
     implementation(libs.play.review)

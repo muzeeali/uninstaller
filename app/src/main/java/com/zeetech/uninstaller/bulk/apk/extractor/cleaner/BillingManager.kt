@@ -16,7 +16,6 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 
 object BillingManager : PurchasesUpdatedListener {
     private const val TAG = "BillingManager"
@@ -42,6 +41,18 @@ object BillingManager : PurchasesUpdatedListener {
 
     private val _productPrices = MutableStateFlow<Map<String, String>>(emptyMap())
     val productPrices = _productPrices.asStateFlow()
+
+    data class PlanOfferInfo(
+        val productId: String,
+        val formattedPrice: String,
+        val priceAmountMicros: Long,
+        val hasFreeTrial: Boolean,
+        val freeTrialDays: Int,
+        val offerToken: String
+    )
+
+    private val _planOffers = MutableStateFlow<Map<String, PlanOfferInfo>>(emptyMap())
+    val planOffers = _planOffers.asStateFlow()
 
     // True once real prices have been fetched from the Play Billing client
     private val _pricesLoaded = MutableStateFlow(false)
@@ -219,116 +230,142 @@ object BillingManager : PurchasesUpdatedListener {
         firebaseAnalytics.setUserProperty("premium_status", if (finalStatus) "premium" else "basic")
     }
 
-    fun fetchProductDetails() {
+    fun fetchProductDetails(silent: Boolean = false) {
         // Guard: do nothing if billing isn't connected — avoids stuck shimmer
         if (!isBillingReady) return
 
-        // Reset loading flag so the paywall UI re-enters its shimmer state
-        // and re-renders once fresh prices arrive from Play Console.
-        _pricesLoaded.value = false
+        // Show shimmer only when prices haven't been loaded yet or non-silent refresh is requested
+        if (!silent || !_pricesLoaded.value) {
+            _pricesLoaded.value = false
+        }
 
         val subProducts = listOf(
             QueryProductDetailsParams.Product.newBuilder().setProductId(PRODUCT_MONTHLY).setProductType(BillingClient.ProductType.SUBS).build(),
             QueryProductDetailsParams.Product.newBuilder().setProductId(PRODUCT_YEARLY).setProductType(BillingClient.ProductType.SUBS).build()
         )
-        val inAppProducts = listOf(
-            QueryProductDetailsParams.Product.newBuilder().setProductId(PRODUCT_LIFETIME).setProductType(BillingClient.ProductType.INAPP).build()
-        )
 
-        // All mutations happen inside scope.launch (Main dispatcher) to eliminate
-        // the threading race between the two concurrent async callbacks.
-        val newPrices = mutableMapOf<String, String>()
-        var completedQueries = 0
-
-        fun checkCompletion() {
-            completedQueries++
-            if (completedQueries == 2) {
-                // Replace prices entirely so stale values from the old price
-                // are not retained when a product is temporarily unavailable.
-                _productPrices.value = newPrices.toMap()
-                _pricesLoaded.value = true   // signal UI: real localized prices are ready
-            }
-        }
-
-        // 1. Query SUBS
         val subsParams = QueryProductDetailsParams.newBuilder().setProductList(subProducts).build()
         billingClient.queryProductDetailsAsync(subsParams) { result, queryResult ->
             scope.launch {
+                val newPrices = mutableMapOf<String, String>()
+                val newOffers = mutableMapOf<String, PlanOfferInfo>()
                 if (result.responseCode == BillingClient.BillingResponseCode.OK) {
                     queryResult.productDetailsList.forEach { details: ProductDetails ->
-                        // Prefer the base-plan offer (skip free-trial phases that have priceAmountMicros == 0)
-                        val basePlanOffer = details.subscriptionOfferDetails
-                            ?.firstOrNull { offer ->
-                                offer.pricingPhases.pricingPhaseList.none { phase -> phase.priceAmountMicros == 0L }
-                            }
-                            ?: details.subscriptionOfferDetails?.firstOrNull()
-                        val price = basePlanOffer
-                            ?.pricingPhases?.pricingPhaseList
-                            ?.firstOrNull { phase -> phase.priceAmountMicros > 0L }
-                            ?.formattedPrice
-                        price?.let { p -> newPrices[details.productId] = p }
+                        val offerInfo = extractPlanOfferInfo(details)
+                        if (offerInfo != null) {
+                            newPrices[details.productId] = offerInfo.formattedPrice
+                            newOffers[details.productId] = offerInfo
+                        }
                     }
                 } else {
                     Log.e(TAG, "Failed to fetch subscriptions details: ${result.responseCode}, ${result.debugMessage}")
                 }
-                checkCompletion()
+                _productPrices.value = newPrices.toMap()
+                _planOffers.value = newOffers.toMap()
+                _pricesLoaded.value = true
             }
         }
+    }
 
-        // 2. Query INAPP
-        val inAppParams = QueryProductDetailsParams.newBuilder().setProductList(inAppProducts).build()
-        billingClient.queryProductDetailsAsync(inAppParams) { result, queryResult ->
-            scope.launch {
-                if (result.responseCode == BillingClient.BillingResponseCode.OK) {
-                    queryResult.productDetailsList.forEach { details: ProductDetails ->
-                        val price = details.oneTimePurchaseOfferDetails?.formattedPrice
-                        price?.let { p -> newPrices[details.productId] = p }
-                    }
-                } else {
-                    Log.e(TAG, "Failed to fetch in-app details: ${result.responseCode}, ${result.debugMessage}")
-                }
-                checkCompletion()
+    private fun extractPlanOfferInfo(details: ProductDetails): PlanOfferInfo? {
+        val offers = details.subscriptionOfferDetails ?: return null
+        offers.forEachIndexed { index, offer ->
+            val phasesDesc = offer.pricingPhases.pricingPhaseList.joinToString(" -> ") { p ->
+                "${p.formattedPrice}(${p.priceAmountMicros}/${p.billingPeriod})"
             }
+            Log.d(TAG, "Product=${details.productId} offer[$index] basePlan=${offer.basePlanId} offerId=${offer.offerId} phases=[$phasesDesc]")
+        }
+        val trialOffer = offers.firstOrNull { offer ->
+            offer.pricingPhases.pricingPhaseList.any { phase -> phase.priceAmountMicros == 0L }
+        }
+        val baseOffer = offers.firstOrNull { offer ->
+            offer.pricingPhases.pricingPhaseList.none { phase -> phase.priceAmountMicros == 0L }
+        } ?: offers.firstOrNull()
+
+        val preferredOffer = trialOffer ?: baseOffer ?: return null
+        val trialPhase = trialOffer?.pricingPhases?.pricingPhaseList
+            ?.firstOrNull { it.priceAmountMicros == 0L }
+        val paidPhase = preferredOffer.pricingPhases.pricingPhaseList
+            .lastOrNull { it.priceAmountMicros > 0L }
+            ?: baseOffer?.pricingPhases?.pricingPhaseList?.firstOrNull { it.priceAmountMicros > 0L }
+            ?: return null
+
+        val trialDays = parseIsoPeriodToDays(trialPhase?.billingPeriod)
+        Log.d(TAG, "Selected for ${details.productId}: price=${paidPhase.formattedPrice}, trialDays=$trialDays, hasTrial=${trialPhase != null && trialDays > 0}")
+        return PlanOfferInfo(
+            productId = details.productId,
+            formattedPrice = paidPhase.formattedPrice,
+            priceAmountMicros = paidPhase.priceAmountMicros,
+            hasFreeTrial = trialPhase != null && trialDays > 0,
+            freeTrialDays = trialDays,
+            offerToken = preferredOffer.offerToken
+        )
+    }
+
+    private fun parseIsoPeriodToDays(period: String?): Int {
+        if (period.isNullOrBlank()) return 0
+        val match = Regex("^P(\\d+)([DWMY])$", RegexOption.IGNORE_CASE).matchEntire(period.trim()) ?: return 0
+        val amount = match.groupValues[1].toIntOrNull() ?: return 0
+        return when (match.groupValues[2].uppercase()) {
+            "D" -> amount
+            "W" -> amount * 7
+            "M" -> amount * 30
+            "Y" -> amount * 365
+            else -> 0
         }
     }
 
     fun launchPurchase(activity: Activity, productId: String) {
         val productType = if (productId == PRODUCT_LIFETIME) BillingClient.ProductType.INAPP else BillingClient.ProductType.SUBS
-
         val productList = listOf(
             QueryProductDetailsParams.Product.newBuilder()
                 .setProductId(productId)
                 .setProductType(productType)
                 .build()
         )
-
         val params = QueryProductDetailsParams.newBuilder().setProductList(productList).build()
 
         billingClient.queryProductDetailsAsync(params) { result, queryResult ->
-            if (result.responseCode == BillingClient.BillingResponseCode.OK && queryResult.productDetailsList.isNotEmpty()) {
-                val productDetails = queryResult.productDetailsList[0]
-                val offerToken = productDetails.subscriptionOfferDetails?.get(0)?.offerToken ?: ""
-
-                val flowParams = BillingFlowParams.newBuilder()
-                    .setProductDetailsParamsList(listOf(
-                        BillingFlowParams.ProductDetailsParams.newBuilder()
-                            .setProductDetails(productDetails)
-                            .apply { if (productType == BillingClient.ProductType.SUBS) setOfferToken(offerToken) }
+            scope.launch {
+                if (result.responseCode == BillingClient.BillingResponseCode.OK && queryResult.productDetailsList.isNotEmpty()) {
+                    val productDetails = queryResult.productDetailsList[0]
+                    if (productType == BillingClient.ProductType.SUBS) {
+                        val offerToken = extractPlanOfferInfo(productDetails)?.offerToken
+                            ?: productDetails.subscriptionOfferDetails?.firstOrNull()?.offerToken
+                            ?: ""
+                        launchSubBillingFlow(activity, productDetails, offerToken)
+                    } else {
+                        val flowParams = BillingFlowParams.newBuilder()
+                            .setProductDetailsParamsList(
+                                listOf(
+                                    BillingFlowParams.ProductDetailsParams.newBuilder()
+                                        .setProductDetails(productDetails)
+                                        .build()
+                                )
+                            )
                             .build()
-                    ))
-                    .build()
-
-                billingClient.launchBillingFlow(activity, flowParams)
-            } else {
-                // Show user feedback instead of silently doing nothing
-                Log.e(TAG, "launchPurchase failed: responseCode=${result.responseCode}, productList empty=${queryResult.productDetailsList.isEmpty()}")
-                scope.launch {
-                    withContext(Dispatchers.Main) {
-                        Toast.makeText(activity, "Unable to start purchase. Please try again.", Toast.LENGTH_SHORT).show()
+                        billingClient.launchBillingFlow(activity, flowParams)
                     }
+                } else {
+                    Log.e(TAG, "launchPurchase failed: responseCode=${result.responseCode}, productList empty=${queryResult.productDetailsList.isEmpty()}")
+                    Toast.makeText(activity, "Unable to start purchase. Please try again.", Toast.LENGTH_SHORT).show()
                 }
             }
         }
+    }
+
+    private fun launchSubBillingFlow(activity: Activity, productDetails: ProductDetails, offerToken: String) {
+        val flowParams = BillingFlowParams.newBuilder()
+            .setProductDetailsParamsList(
+                listOf(
+                    BillingFlowParams.ProductDetailsParams.newBuilder()
+                        .setProductDetails(productDetails)
+                        .setOfferToken(offerToken)
+                        .build()
+                )
+            )
+            .build()
+        billingClient.launchBillingFlow(activity, flowParams)
     }
 
     fun restorePurchases() {

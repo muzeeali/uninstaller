@@ -114,25 +114,41 @@
     <string name="action_cancel">Cancel</string>
 
     <!-- Paywall -->
-    <string name="paywall_title">Go Premium</string>
-    <string name="paywall_subtitle">Unlock all features &amp; remove ads</string>
-    <string name="paywall_feature_ads">Remove All Ads</string>
-    <string name="paywall_feature_history">Unlock Full History</string>
-    <string name="paywall_feature_future">All Future Features</string>
+    <string name="paywall_title">Support an indie app</string>
+    <string name="paywall_subtitle">Unlock every feature and enjoy a focused, ad-free experience.</string>
+    <string name="paywall_feature_advanced">Unlock all advanced features</string>
+    <string name="paywall_feature_storage">Remove app data and storage completely</string>
+    <string name="paywall_feature_history">Track history and memory saved</string>
+    <string name="paywall_feature_no_ads">No ads or interruptions</string>
     <string name="paywall_plan_monthly">Monthly</string>
     <string name="paywall_plan_yearly">Yearly</string>
-    <string name="paywall_plan_lifetime">Lifetime</string>
+    <string name="paywall_monthly_subtitle">Billed monthly · Cancel anytime</string>
+    <string name="paywall_yearly_subtitle">Billed annually · Cancel anytime</string>
+    <string name="paywall_monthly_trial_subtitle">%1$d days free · Then %2$s/month</string>
+    <string name="paywall_yearly_trial_subtitle">%1$d days free · Then %2$s/year</string>
+    <string name="paywall_yearly_discount">Yearly · %1$d%% off</string>
+    <string name="paywall_badge_popular">MOST POPULAR</string>
     <string name="paywall_per_month">/ month</string>
     <string name="paywall_per_year">/ year</string>
-    <string name="paywall_one_time"> one-time</string>
-    <string name="paywall_badge_lifetime">BEST VALUE</string>
-    <string name="paywall_action_subscribe">Subscribe Now</string>
-    <string name="paywall_action_restore">Restore Purchases</string>
-    <string name="paywall_footer_note">Subscription automatically renews. Cancel anytime in Play Store.</string>
+    <string name="paywall_start_free_trial">Start %1$d-Day Free Trial</string>
+    <string name="paywall_unlock_price">Unlock Pro — %1$s</string>
+    <string name="paywall_action_subscribe">Start 7-Day Free Trial</string>
+    <string name="paywall_action_restore">Restore purchase</string>
+    <string name="paywall_privacy">Privacy policy</string>
+    <string name="paywall_terms">Terms</string>
+    <string name="paywall_guarantee">Cancel anytime in Google Play. No commitment.</string>
 
-    <!-- Settings & Status -->
+    <!-- Settings, History Gate & Pro Status -->
     <string name="status_pro">PRO</string>
     <string name="status_free">FREE</string>
-    <string name="settings_premium_title">Upgrade to Premium</string>
-    <string name="settings_premium_desc">Remove ads &amp; unlock all features</string>
+    <string name="settings_premium_title">Upgrade to Pro</string>
+    <string name="settings_premium_desc">Batch cleaning, automatic storage alerts, and zero ads</string>
+    <string name="premium_active">Pro Active</string>
+    <string name="premium_active_desc">Full clean power, complete history &amp; zero ads active</string>
+    <string name="action_manage_subscription">Manage Subscription</string>
+    <string name="dialog_unlock_history_title">Unlock App History</string>
+    <string name="dialog_unlock_history_desc">Track all uninstalled apps, installation dates, and total storage reclaimed.</string>
+    <string name="action_watch_ad_24h">Watch Ad (Free for 24h)</string>
+    <string name="action_go_pro_unlimited">Go Pro (Ad-Free &amp; Unlimited)</string>
+    <string name="action_not_now">Not Now</string>
 </resources>
